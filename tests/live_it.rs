@@ -574,7 +574,18 @@ async fn scenario() {
     assert_eq!(stranger.status, 200, "the page is the same for any id");
     assert!(header(&stranger, "content-security-policy").contains("frame-ancestors 'none'"));
     let presenter_page = t.raw(&acme, None, "GET", &format!("/present/{live}"), Value::Null, Value::Null).await.unwrap();
-    assert!(String::from_utf8(presenter_page.body).unwrap().contains("moq-publish-0.5.6.js"));
+    let presenter_html = String::from_utf8(presenter_page.body).unwrap();
+    assert!(presenter_html.contains("moq-publish-0.5.6.js"));
+    // LIVE-3: the watch page carries the questions panel, written without inline handlers or markup built from text; the presenter's page has none.
+    assert!(html.contains("id=\"qa\""), "the watch page's questions panel");
+    for route in ["/feed", "/ask", "/vote"] {
+        assert!(html.contains(route), "the watch page's script calls {route}");
+    }
+    assert!(!html.contains("onclick=") && !html.contains("innerHTML"), "no inline handler, no markup made of what people typed");
+    assert!(
+        !presenter_html.contains("id=\"qa\"") && !presenter_html.contains("onclick=") && !presenter_html.contains("innerHTML"),
+        "the present page has no panel"
+    );
     refused(t.raw(&acme, None, "GET", "/watch/not-an-id", Value::Null, Value::Null).await, "not found");
     // The embed description another app uses: a broadcast about its record, only for those who may watch.
     let (_, listed) = t.call(&acme, Some(&asha), "GET", "/embed", json!({"entity": "Broadcast", "record": private.to_string()}), Value::Null).await.unwrap();

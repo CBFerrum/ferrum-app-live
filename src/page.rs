@@ -35,7 +35,8 @@ pub fn render(present: bool, module: &str, bundled: Option<&str>, relay: Option<
     let websocket = relay_origin.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let ancestors = if frames.is_empty() { "'none'".to_string() } else { frames.join(" ") };
     let script = if present { "present" } else { "watch" };
-    let html = PAGE.replace("__NONCE__", &nonce).replace("__MODULE__", module).replace("__KIND__", script);
+    // The questions panel is the watch page's alone: the presenter's page has none.
+    let html = PAGE.replace("__QA__", if present { "" } else { QA }).replace("__NONCE__", &nonce).replace("__MODULE__", module).replace("__KIND__", script);
     let mut res = SiteResponse::text(200, "text/html; charset=utf-8", html);
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}' 'wasm-unsafe-eval' {module_origin}; style-src 'unsafe-inline'; connect-src 'self' {relay_origin} {websocket} {module_origin}; \
@@ -55,6 +56,9 @@ pub fn render(present: bool, module: &str, bundled: Option<&str>, relay: Option<
     res
 }
 
+/// The watch page's questions panel: written in the markup, not by the script, so the presenter's page can leave it out.
+const QA: &str = r#"<section id="qa" hidden><ul id="qa-list"></ul><div id="qa-poll"></div><form id="qa-form"><input id="qa-name" maxlength="80" placeholder="Your name (optional)" aria-label="Your name (optional)" autocomplete="off"><textarea id="qa-text" maxlength="500" rows="2" placeholder="Ask a question" aria-label="Ask a question"></textarea><button id="qa-send" type="submit">Ask</button></form><p id="qa-note" role="status" aria-live="polite"></p></section>"#;
+
 const PAGE: &str = r#"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title></title>
 <style>
@@ -64,8 +68,13 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.
 main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;box-sizing:border-box}
 #stage{width:100%;max-width:1280px}#stage canvas,#stage video{width:100%;height:auto;background:#000;display:block;aspect-ratio:16/9}
 #words{text-align:center;max-width:40em;overflow-wrap:anywhere}#words a{color:inherit}
+#qa{width:100%;max-width:40em;display:flex;flex-direction:column;gap:8px;font-size:14px;overflow-wrap:anywhere}#qa[hidden]{display:none}
+#qa ul{margin:0;padding-left:1.2em}#qa form{display:flex;flex-direction:column;gap:6px}
+#qa input,#qa textarea{font:inherit;color:inherit;background:transparent;border:1px solid var(--muted);border-radius:4px;padding:4px 6px;width:100%;box-sizing:border-box}
+#qa button{font:inherit;color:inherit;cursor:pointer;padding:4px 10px}#qa-poll button{display:block;margin:4px 0;width:100%;text-align:left}
+#qa-note{margin:0;color:var(--muted)}
 </style></head>
-<body><main><div id="stage" hidden></div><div id="words" role="status" aria-live="polite"></div></main>
+<body><main><div id="stage" hidden></div><div id="words" role="status" aria-live="polite"></div>__QA__</main>
 <script nonce="__NONCE__">
 (() => {
   const kind = "__KIND__";
@@ -80,13 +89,13 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
     words.textContent = text || '';
     if (replay) { const a = document.createElement('a'); a.href = replay; a.rel = 'noopener'; a.textContent = replayText || replay; words.append(document.createElement('br'), a); }
   };
-  const call = async (path) => {
-    const res = await fetch(base + '/broadcasts/' + id + '/' + path, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ link, seat }) });
+  const call = async (path, extra) => {
+    const res = await fetch(base + '/broadcasts/' + id + path, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ link, seat }, extra || {})) });
     let body = {}; try { body = await res.json(); } catch (e) {}
     return { ok: res.ok, status: res.status, body };
   };
-  const first = kind === 'present' ? 'publish' : 'watch';
-  const again = kind === 'present' ? 'publish/refresh' : 'watch/refresh';
+  const first = kind === 'present' ? '/publish' : '/watch';
+  const again = kind === 'present' ? '/publish/refresh' : '/watch/refresh';
   let el = null, timer = null, defined = null;
   const mod = "__MODULE__";
   const define = () => defined || (defined = import(/^https:|^http:/.test(mod) ? mod : base + '/module/' + mod));
@@ -103,19 +112,68 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
     el.setAttribute(e.url_attr, o.url);
     say('');
   };
+  // Questions and polls (watch page only): the panel shows while a seat is held and the broadcast is live.
+  const qa = document.getElementById('qa');
+  const voted = new Set();
+  let qaTimer = null;
+  const qaNote = (text) => { document.getElementById('qa-note').textContent = text || ''; };
+  const stopQa = () => { clearInterval(qaTimer); qaTimer = null; if (qa) qa.hidden = true; };
+  const renderFeed = (f) => {
+    const list = document.getElementById('qa-list'); list.replaceChildren();
+    for (const q of f.questions || []) {
+      if (q.status !== 'Shown' && q.status !== 'Answered') continue;
+      const li = document.createElement('li');
+      li.textContent = q.text + (q.name ? ' - ' + q.name : '') + (q.status === 'Answered' ? ' (answered)' : '');
+      list.append(li);
+    }
+    const box = document.getElementById('qa-poll'); box.replaceChildren();
+    const p = f.poll; if (!p) return;
+    const head = document.createElement('strong'); head.textContent = p.question; box.append(head);
+    const done = (p.mine !== null && p.mine !== undefined) || voted.has(p.id);
+    p.options.forEach((o, i) => {
+      const b = document.createElement('button'); b.type = 'button'; b.disabled = done;
+      b.textContent = o + (done ? ' (' + (p.counts[i] || 0) + ')' : '');
+      if (p.mine === i) b.setAttribute('aria-pressed', 'true');
+      b.addEventListener('click', () => vote(p.id, i));
+      box.append(b);
+    });
+  };
+  const refreshQa = async () => {
+    if (document.visibilityState !== 'visible') return;
+    let r; try { r = await call('/feed'); } catch (e) { return; }
+    if (r.ok) renderFeed(r.body); else if (r.status === 404 || r.status === 409) stopQa();
+  };
+  const startQa = () => { if (!qa) return; qa.hidden = false; if (!qaTimer) { qaTimer = setInterval(refreshQa, 5000); refreshQa(); } };
+  const vote = async (poll, option) => {
+    let r; try { r = await call('/vote', { poll, option }); } catch (e) { qaNote('Your vote was not counted. Try again.'); return; }
+    if (r.ok) { voted.add(poll); qaNote(''); await refreshQa(); } else qaNote(r.body.message || 'Your vote was not counted.');
+  };
+  if (qa) document.getElementById('qa-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const send = document.getElementById('qa-send'), text = document.getElementById('qa-text');
+    if (send.disabled || !text.value.trim()) return;
+    send.disabled = true;
+    try {
+      const r = await call('/ask', { text: text.value, name: document.getElementById('qa-name').value });
+      if (r.ok) { text.value = ''; qaNote('Sent. A moderator will show it.'); } else qaNote(r.body.message || 'Your question was not sent.');
+    } catch (e) { qaNote('Your question was not sent. Try again.'); }
+    send.disabled = false;
+  });
   const loop = async (path) => {
     clearTimeout(timer);
     let r;
     try { r = await call(path); } catch (e) { timer = setTimeout(() => loop(path), 5000); return; }
     const b = r.body;
-    if (r.ok && b.token) { await show(b); timer = setTimeout(() => loop(again), Math.max(5, b.refresh_in) * 1000); return; }
+    if (r.ok && b.token) { await show(b); startQa(); timer = setTimeout(() => loop(again), Math.max(5, b.refresh_in) * 1000); return; }
     if (r.ok && b.status) {
+      stopQa();
       document.title = b.title || '';
       say(b.text, b.replay_url, b.replay_text);
       if (b.status === 'Scheduled') timer = setTimeout(() => loop(first), 10000);
       if (el && b.status !== 'Live') { el.remove(); el = null; stage.hidden = true; }
       return;
     }
+    stopQa();
     say(b.message || '');
     if (path === again) { el && el.remove(); el = null; stage.hidden = true; if (r.status === 404 || r.status === 409) return; }
     if (r.status === 503 || r.status === 429) timer = setTimeout(() => loop(first), 15000);
