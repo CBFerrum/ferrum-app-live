@@ -15,6 +15,7 @@ mod broadcast;
 mod health;
 mod keys;
 mod links;
+mod members;
 mod module;
 mod page;
 mod payments;
@@ -68,11 +69,19 @@ pub fn register_with(hooks: &mut HookRegistry, relay: Arc<dyn relay::Relay>) {
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
         h.register("Broadcast", Arc::new(payments::PriceHook));
     });
+    // The connector with Finance: only where Live for Members is installed.
+    hooks.scoped(&[members::PACKAGE.to_string()], |h| {
+        h.register("Broadcast", Arc::new(members::AccessHook));
+    });
 }
 
 /// The manifest of the connector app with Payments (`connectors/payments/app.yaml`): its package is `live_payments`, its
 /// code this crate's. It ships with Live.
 pub const PAYMENTS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.yaml");
+
+/// The manifest of the connector app with Finance (`connectors/members/app.yaml`): its package is `live_members`, its code
+/// this crate's. It ships with Live.
+pub const MEMBERS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/members/app.yaml");
 
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {

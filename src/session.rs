@@ -86,13 +86,26 @@ fn offer(relay: &dyn Relay, set: &settings::Settings, tenant: Uuid, id: Uuid, ac
     }))
 }
 
-/// Whether a signed-in person may watch: by the platform's rights, and where the broadcast sells tickets (`payments.rs`)
-/// only a person of the workspace by right, never by the open door: others hold a ticket's link.
+/// Whether a signed-in person may watch: by the platform's rights; where the broadcast sells tickets (`payments.rs`) or is
+/// for members (`members.rs`) only a person of the workspace by right, never by the open door, and for members besides
+/// those whose subscription grants its access. Others hold a ticket's link.
 pub(crate) async fn person_right(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, level: u8, id: Uuid) -> Result<bool> {
-    if crate::payments::price(doc).is_none() {
+    let members = crate::members::access(doc);
+    if members.is_none() && crate::payments::price(doc).is_none() {
         return access::person_may_watch(k, ctx, tx, doc, level, id).await;
     }
-    Ok(!ctx.outside && access::person_may_watch(k, ctx, tx, doc, level.min(2), id).await?)
+    if !ctx.outside && access::person_may_watch(k, ctx, tx, doc, level.min(2), id).await? {
+        return Ok(true);
+    }
+    Ok(match members {
+        Some(access) => crate::members::holds(k, ctx, tx, access, id).await,
+        None => false,
+    })
+}
+
+/// Whether a broadcast admits by a viewing link or the open door at all: not a members' one.
+pub(crate) fn admits_anyone(doc: &Doc) -> bool {
+    crate::members::access(doc).is_none()
 }
 
 /// Who a watcher is, if they may watch: the platform's rights first, then a viewing link, then the open door.
@@ -112,16 +125,16 @@ pub(crate) async fn viewer(
     {
         return Ok(Some((Viewer::Person(ctx.user), ctx.user.to_string())));
     }
-    if let (Some(secret), true) = (who.link, level >= 2)
+    if let (Some(secret), true) = (who.link, level >= 2 && admits_anyone(doc))
         && let Some(link) = links::find(tx, tenant, id, "Viewer", secret).await?
     {
         return Ok(Some((Viewer::Link(link.id), format!("{}/{nonce}", link.id))));
     }
     // The open door: closed on a broadcast that sells tickets, whatever its audience.
-    Ok((level >= 3 && crate::payments::price(doc).is_none()).then_some((Viewer::Browser, nonce)))
+    Ok((level >= 3 && admits_anyone(doc) && crate::payments::price(doc).is_none()).then_some((Viewer::Browser, nonce)))
 }
 
-/// What a refused watcher is told of the broadcast (`POST watch`'s refusal): a ticket's price where tickets are sold. None
+/// What a refused watcher is told of the broadcast (`POST watch`'s refusal): a ticket's price where tickets are sold, that it is for members. None
 /// when there is nothing to add: the refusal is the plain one.
 pub(crate) async fn refusal(k: &Kernel, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
     let sys = system(k, tenant).await?;
@@ -130,6 +143,11 @@ pub(crate) async fn refusal(k: &Kernel, tenant: Uuid, id: Uuid) -> Result<Option
     let Ok(doc) = read(k, &sys, &mut tx, id).await else { return Ok(None) };
     let mut out = json!({"message": set.text("text_unavailable")});
     let mut more = false;
+    if crate::members::access(&doc).is_some() {
+        out["members"] = json!(true);
+        out["message"] = json!(crate::members::REFUSAL);
+        more = true;
+    }
     if let Some(ticket) = crate::payments::offer(k, &sys, &mut tx, &set, &doc).await? {
         out["ticket"] = ticket;
         more = true;
@@ -377,12 +395,12 @@ async fn holds(k: &Kernel, tx: &mut Tx, set: &settings::Settings, doc: &Doc, ten
         });
     }
     let (right, seat) = match (kind, named) {
-        (Some("b"), _) => (level >= 3 && crate::payments::price(doc).is_none(), who),
+        (Some("b"), _) => (level >= 3 && admits_anyone(doc) && crate::payments::price(doc).is_none(), who),
         (Some("u"), Some(user)) => match person(k, tenant, user).await {
             Some(ctx) => (person_right(k, &ctx, tx, doc, level, id).await?, seat),
             None => (false, None),
         },
-        (Some("l"), Some(link)) => (level >= 2 && links::by_id(tx, tenant, id, "Viewer", link).await?.is_some(), seat),
+        (Some("l"), Some(link)) => (level >= 2 && admits_anyone(doc) && links::by_id(tx, tenant, id, "Viewer", link).await?.is_some(), seat),
         _ => (false, None),
     };
     Ok(match (right, seat) {

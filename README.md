@@ -250,7 +250,7 @@ The leaders are streaming and webinar products: YouTube Live, Vimeo Livestream, 
 | Open source | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Self-hosted | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 
-Notes: 🟡 for Ferrum on low delay and the presenter studio means they are built and tested against fakes, not yet against a real relay or a browser with a camera; the studio is camera and microphone with a device check and a switch to a shared screen while on air, with no layouts or overlays. 🟡 for Q&A and polls: moderated questions and one-vote-a-seat polls on the shell's watch page, the presenter page and also on the public page (for link holders and anyone the door is open to); no open chat. 🟡 for tickets: tickets through Payments (the Live Tickets package: a broadcast's price, a ticket bought on the public page mints one viewing link, sent to its buyer); a refund in Payments does not take the link away, it stays valid until it expires; no memberships yet. 🟡 for analytics: viewers now, the peak, different viewers and the audience minute by minute with viewer-minutes; no geography, device or referrer (seats keep no such thing, by design). 🟡 for captions means the player shows what the broadcast's catalogue offers; Live makes none. 🟡 for leaders usually means a paid tier or a limited form. Owncast's delay is that of HLS.
+Notes: 🟡 for Ferrum on low delay and the presenter studio means they are built and tested against fakes, not yet against a real relay or a browser with a camera; the studio is camera and microphone with a device check and a switch to a shared screen while on air, with no layouts or overlays. 🟡 for Q&A and polls: moderated questions and one-vote-a-seat polls on the shell's watch page, the presenter page and also on the public page (for link holders and anyone the door is open to); no open chat. 🟡 for tickets: tickets through Payments (the Live Tickets package: a broadcast's price, a ticket bought on the public page mints one viewing link, sent to its buyer); a refund in Payments does not take the link away, it stays valid until it expires; and a members' paywall through Finance's subscriptions (the Live for Members package: only signed-in people whose subscription grants the broadcast's access watch; links and the open door are refused; Finance not answering closes it). 🟡 for analytics: viewers now, the peak, different viewers and the audience minute by minute with viewer-minutes; no geography, device or referrer (seats keep no such thing, by design). 🟡 for captions means the player shows what the broadcast's catalogue offers; Live makes none. 🟡 for leaders usually means a paid tier or a limited form. Owncast's delay is that of HLS.
 
 ### 🏆 Where Live stands out
 
@@ -302,7 +302,7 @@ Notes: 🟡 for Ferrum on low delay and the presenter studio means they are buil
 - [ ] Chat, Q&A and polls.
 - [ ] Registration with reminders and follow-up.
 - [ ] Geography and device analytics (the audience minute by minute and viewer-minutes are in 0.5.0).
-- [ ] Memberships; a refund that takes a ticket's link away.
+- [ ] A refund that takes a ticket's link away.
 
 **Product**
 - [ ] A calendar of broadcasts and a replay list.

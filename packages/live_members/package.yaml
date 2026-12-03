@@ -1,0 +1,13 @@
+package: live_members
+version: 0.1.0
+label: Live for Members
+description: A broadcast only people holding a subscription's access may watch.
+depends: [live, finance]
+field_prefix: lmem_
+# Finance's question it asks through the platform's gate (src/members.rs), at the version it was built for.
+uses:
+  - {capability: finance.subscription_access.holds, version: "^0.3"}
+overlays:
+  - entity: Broadcast
+    ops:
+      - {op: add_field, column: true, field: {name: lmem_access, type: link, to: SubscriptionAccess, label: Members' Access, description: "Only signed-in people holding it watch; the workspace's people always"}}
