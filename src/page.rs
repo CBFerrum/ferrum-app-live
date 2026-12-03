@@ -35,8 +35,12 @@ pub fn render(present: bool, module: &str, bundled: Option<&str>, relay: Option<
     let websocket = relay_origin.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let ancestors = if frames.is_empty() { "'none'".to_string() } else { frames.join(" ") };
     let script = if present { "present" } else { "watch" };
-    // The questions panel is the watch page's alone: the presenter's page has none.
-    let html = PAGE.replace("__QA__", if present { "" } else { QA }).replace("__NONCE__", &nonce).replace("__MODULE__", module).replace("__KIND__", script);
+    // The ticket offer and the questions panel are the watch page's alone: the presenter's page has neither.
+    let html = PAGE
+        .replace("__QA__", &if present { String::new() } else { format!("{TICKET}{QA}") })
+        .replace("__NONCE__", &nonce)
+        .replace("__MODULE__", module)
+        .replace("__KIND__", script);
     let mut res = SiteResponse::text(200, "text/html; charset=utf-8", html);
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}' 'wasm-unsafe-eval' {module_origin}; style-src 'unsafe-inline'; connect-src 'self' {relay_origin} {websocket} {module_origin}; \
@@ -59,6 +63,9 @@ pub fn render(present: bool, module: &str, bundled: Option<&str>, relay: Option<
 /// The watch page's questions panel: written in the markup, not by the script, so the presenter's page can leave it out.
 const QA: &str = r#"<section id="qa" hidden><ul id="qa-list"></ul><div id="qa-poll"></div><form id="qa-form"><input id="qa-name" maxlength="80" placeholder="Your name (optional)" aria-label="Your name (optional)" autocomplete="off"><textarea id="qa-text" maxlength="500" rows="2" placeholder="Ask a question" aria-label="Ask a question"></textarea><button id="qa-send" type="submit">Ask</button></form><p id="qa-note" role="status" aria-live="polite"></p></section>"#;
 
+/// Where a refused watcher of a ticketed broadcast buys a ticket (shown by the script only when the refusal says tickets are sold).
+const TICKET: &str = r#"<section id="ticket" hidden><p id="ticket-price"></p><input id="ticket-email" type="email" maxlength="254" placeholder="Your email address" aria-label="Your email address" autocomplete="email"><button id="ticket-buy" type="button">Buy a ticket</button><p id="ticket-note" role="status" aria-live="polite"></p></section>"#;
+
 const PAGE: &str = r#"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title></title>
 <style>
@@ -72,7 +79,9 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
 #qa ul{margin:0;padding-left:1.2em}#qa form{display:flex;flex-direction:column;gap:6px}
 #qa input,#qa textarea{font:inherit;color:inherit;background:transparent;border:1px solid var(--muted);border-radius:4px;padding:4px 6px;width:100%;box-sizing:border-box}
 #qa button{font:inherit;color:inherit;cursor:pointer;padding:4px 10px}#qa-poll button{display:block;margin:4px 0;width:100%;text-align:left}
-#qa-note{margin:0;color:var(--muted)}
+#qa-note,#ticket-note{margin:0;color:var(--muted)}
+#ticket{display:flex;flex-direction:column;gap:8px;max-width:24em;width:100%}#ticket[hidden]{display:none}#ticket input{font:inherit;color:inherit;background:transparent;border:1px solid var(--muted);border-radius:4px;padding:4px 6px}
+#ticket button{font:inherit;color:inherit;cursor:pointer;padding:4px 10px}#ticket p{margin:0}
 </style></head>
 <body><main><div id="stage" hidden></div><div id="words" role="status" aria-live="polite"></div>__QA__</main>
 <script nonce="__NONCE__">
@@ -159,12 +168,30 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
     } catch (e) { qaNote('Your question was not sent. Try again.'); }
     send.disabled = false;
   });
+  // Tickets (watch page only): offered when the refusal says the broadcast sells them.
+  const tk = document.getElementById('ticket');
+  if (tk) document.getElementById('ticket-buy').addEventListener('click', async () => {
+    const buy = document.getElementById('ticket-buy'), note = document.getElementById('ticket-note'), email = document.getElementById('ticket-email').value.trim();
+    if (!email || buy.disabled) return;
+    buy.disabled = true; note.textContent = '';
+    try {
+      const r = await call('/ticket', { email });
+      if (r.ok && /^https?:\/\//.test(r.body.pay_url || '')) { location.href = r.body.pay_url; return; }
+      note.textContent = r.body.message || 'A ticket could not be asked for.';
+    } catch (e) { note.textContent = 'A ticket could not be asked for. Try again.'; }
+    buy.disabled = false;
+  });
+  const offerTicket = (o) => {
+    if (!tk) return;
+    document.getElementById('ticket-price').textContent = 'A ticket costs ' + o.price + (o.currency ? ' ' + o.currency : '') + '.';
+    tk.hidden = false;
+  };
   const loop = async (path) => {
     clearTimeout(timer);
     let r;
     try { r = await call(path); } catch (e) { timer = setTimeout(() => loop(path), 5000); return; }
     const b = r.body;
-    if (r.ok && b.token) { await show(b); startQa(); timer = setTimeout(() => loop(again), Math.max(5, b.refresh_in) * 1000); return; }
+    if (r.ok && b.token) { if (tk) tk.hidden = true; await show(b); startQa(); timer = setTimeout(() => loop(again), Math.max(5, b.refresh_in) * 1000); return; }
     if (r.ok && b.status) {
       stopQa();
       document.title = b.title || '';
@@ -175,6 +202,7 @@ main{min-height:100%;display:flex;flex-direction:column;align-items:center;justi
     }
     stopQa();
     say(b.message || '');
+    if (path === first && b.ticket) offerTicket(b.ticket);
     if (path === again) { el && el.remove(); el = null; stage.hidden = true; if (r.status === 404 || r.status === 409) return; }
     if (r.status === 503 || r.status === 429) timer = setTimeout(() => loop(first), 15000);
   };

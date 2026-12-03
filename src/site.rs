@@ -9,6 +9,7 @@
 //! * `GET /broadcasts/{id}/embed`, `GET /embed?entity=&record=`: what another app needs to put the player
 //!   beside its own content.
 //! * `GET /watch/{id}`, `GET /present/{id}`: the pages. A link's secret is the address's fragment (`#k=`).
+//! * `POST /broadcasts/{id}/ticket {email}`: asks to buy a ticket where the broadcast sells them (payments.rs): → `{pay_url}`.
 //! * `POST /broadcasts/{id}/ask {seat, link?, text, name?}`, `…/feed`, `…/vote {seat, link?, poll, option}`: questions
 //!   and polls, by the seat the caller watches from (qa.rs).
 //! * `POST /relay/auth {event, path, token | query}`: the relay's question at a session's start and every half minute
@@ -79,14 +80,24 @@ impl Site for LiveSite {
                 let (link, seat) = (text("link"), text("seat"));
                 let who = Caller { ctx: req.user.as_ref(), link: link.as_deref(), nonce: seat.as_deref() };
                 match rest {
-                    ["watch"] | ["watch", "refresh"] => match session::watch(k, self.relay.as_ref(), tenant, id, &who, rest.len() == 2).await? {
-                        Outcome::Offer(v) | Outcome::State(v) => json_response(200, &v),
-                        Outcome::Full(text) => {
+                    ["watch"] | ["watch", "refresh"] => match session::watch(k, self.relay.as_ref(), tenant, id, &who, rest.len() == 2).await {
+                        Ok(Outcome::Offer(v) | Outcome::State(v)) => json_response(200, &v),
+                        Ok(Outcome::Full(text)) => {
                             let mut r = json_response(503, &json!({"error": "full", "message": text}));
                             r.headers.push(("retry-after".into(), "15".into()));
                             r
                         }
+                        // A refusal that tells more: a broadcast that sells tickets says so, to a first request only.
+                        Err(Error::NotFound(m)) => match session::refusal(k, tenant, id).await.ok().flatten() {
+                            Some(v) if rest.len() == 1 => json_response(404, &v),
+                            _ => return Err(Error::NotFound(m)),
+                        },
+                        Err(e) => return Err(e),
                     },
+                    ["ticket"] => {
+                        let (status, answer) = crate::payments::buy(k, tenant, id, text("email").as_deref()).await?;
+                        json_response(status, &answer)
+                    }
                     ["watch", "leave"] => {
                         session::leave(k, tenant, id, &who).await?;
                         json_response(200, &json!({"left": true}))

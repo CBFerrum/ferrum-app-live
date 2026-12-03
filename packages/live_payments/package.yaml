@@ -1,0 +1,33 @@
+package: live_payments
+version: 0.1.0
+label: Live Tickets
+description: Paid tickets for a broadcast through Payments - a ticket bought mints one viewing link, sent to its buyer.
+depends: [live, payments]
+field_prefix: lpay_
+# Payments' operations it calls through the platform's gate (src/payments.rs), at the versions it was built for.
+uses:
+  - {capability: payments.payment_intent.create, version: "^0.1"}
+  - {capability: payments.payment_intent.read, version: "^0.1"}
+overlays:
+  - entity: Broadcast
+    ops:
+      - {op: add_field, column: true, field: {name: lpay_price, type: decimal, min: "0", label: Ticket Price, description: "In the payment account's currency. Empty or 0: no ticket is asked for"}}
+  - entity: LiveSettings
+    ops:
+      - {op: add_field, column: true, field: {name: lpay_payment_account, type: link, to: PaymentAccount, label: Ticket Payment Account, description: "The payment account (Payments) tickets are paid through. Empty: no tickets are sold"}}
+roles:   # the same role names as package live: rules merge
+  - {name: Live Manager, permissions: [{entity: LiveTicket, read: true, export: true}]}
+messages:
+  - key: live.ticket_link
+    label: "To a ticket's buyer: the viewing link"
+    entity: LiveTicket
+    category: transactional
+    channels: [email]
+    values: [title, link, starts]
+    languages:
+      en:
+        email:
+          subject: "Your ticket: {{ values.title }}"
+          body: "<p>Thank you. Watch here: <a href=\"{{ values.link }}\">{{ values.link }}</a></p><p>{{ values.starts }}</p><p>The link is yours alone: it admits one viewer at a time.</p>"
+personal_data:
+  - {entity: LiveTicket, match: buyer_email, erase: [buyer_email]}

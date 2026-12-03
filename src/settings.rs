@@ -33,6 +33,11 @@ impl Settings {
         self.raw(name).and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
+    /// The record a link field names (a payment account); none when it is not set.
+    pub fn link(&self, name: &str) -> Option<uuid::Uuid> {
+        crate::id(&self.row, name)
+    }
+
     /// The relay as browsers reach it, without a trailing slash; none until an administrator names it.
     pub fn relay_url(&self) -> Option<String> {
         let url = self.text("relay_url");

@@ -1,0 +1,18 @@
+- name: LiveTicket
+  label: Ticket
+  label_plural: Tickets
+  kind: master
+  module: live
+  title_field: buyer_email
+  description: One paid admission to one broadcast. Made when someone asks to buy; Paid when Payments says the money was taken, which mints its one viewing link.
+  agent: {money: {amount: amount, currency: currency}, decides: false, sends: false, external: [create]}
+  fields:
+    - {name: broadcast, type: link, to: Broadcast, required: true, read_only: true, in_list: true, in_filter: true}
+    - {name: buyer_email, type: email, required: true, read_only: true, in_list: true}
+    - {name: amount, type: decimal, required: true, read_only: true, in_list: true}
+    - {name: currency, type: data, read_only: true}
+    - {name: status, type: select, options: [Pending, Paid, Lapsed], default: Pending, read_only: true, in_list: true, in_filter: true}
+    - {name: intent, type: data, read_only: true, hidden: true}
+    - {name: link, type: link, to: BroadcastLink, read_only: true}
+    - {name: paid_at, type: datetime, read_only: true}
+  list: {columns: [created_at, broadcast, buyer_email, amount, status], sort: created_at desc}

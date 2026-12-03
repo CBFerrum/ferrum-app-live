@@ -86,6 +86,15 @@ fn offer(relay: &dyn Relay, set: &settings::Settings, tenant: Uuid, id: Uuid, ac
     }))
 }
 
+/// Whether a signed-in person may watch: by the platform's rights, and where the broadcast sells tickets (`payments.rs`)
+/// only a person of the workspace by right, never by the open door: others hold a ticket's link.
+pub(crate) async fn person_right(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, level: u8, id: Uuid) -> Result<bool> {
+    if crate::payments::price(doc).is_none() {
+        return access::person_may_watch(k, ctx, tx, doc, level, id).await;
+    }
+    Ok(!ctx.outside && access::person_may_watch(k, ctx, tx, doc, level.min(2), id).await?)
+}
+
 /// Who a watcher is, if they may watch: the platform's rights first, then a viewing link, then the open door.
 pub(crate) async fn viewer(
     k: &Kernel,
@@ -99,7 +108,7 @@ pub(crate) async fn viewer(
     let level = set.audience(doc);
     let nonce = who.nonce.filter(|n| nonce_ok(n)).unwrap_or_default().to_string();
     if let Some(ctx) = who.ctx
-        && access::person_may_watch(k, ctx, tx, doc, level, id).await?
+        && person_right(k, ctx, tx, doc, level, id).await?
     {
         return Ok(Some((Viewer::Person(ctx.user), ctx.user.to_string())));
     }
@@ -108,7 +117,24 @@ pub(crate) async fn viewer(
     {
         return Ok(Some((Viewer::Link(link.id), format!("{}/{nonce}", link.id))));
     }
-    Ok((level >= 3).then_some((Viewer::Browser, nonce)))
+    // The open door: closed on a broadcast that sells tickets, whatever its audience.
+    Ok((level >= 3 && crate::payments::price(doc).is_none()).then_some((Viewer::Browser, nonce)))
+}
+
+/// What a refused watcher is told of the broadcast (`POST watch`'s refusal): a ticket's price where tickets are sold. None
+/// when there is nothing to add: the refusal is the plain one.
+pub(crate) async fn refusal(k: &Kernel, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
+    let sys = system(k, tenant).await?;
+    let mut tx = k.db.tenant_tx(tenant).await?;
+    let set = settings::load(k, &sys, &mut tx).await?;
+    let Ok(doc) = read(k, &sys, &mut tx, id).await else { return Ok(None) };
+    let mut out = json!({"message": set.text("text_unavailable")});
+    let mut more = false;
+    if let Some(ticket) = crate::payments::offer(k, &sys, &mut tx, &set, &doc).await? {
+        out["ticket"] = ticket;
+        more = true;
+    }
+    Ok(more.then_some(out))
 }
 
 pub(crate) fn seat_kind(v: &Viewer) -> &'static str {
@@ -351,9 +377,9 @@ async fn holds(k: &Kernel, tx: &mut Tx, set: &settings::Settings, doc: &Doc, ten
         });
     }
     let (right, seat) = match (kind, named) {
-        (Some("b"), _) => (level >= 3, who),
+        (Some("b"), _) => (level >= 3 && crate::payments::price(doc).is_none(), who),
         (Some("u"), Some(user)) => match person(k, tenant, user).await {
-            Some(ctx) => (access::person_may_watch(k, &ctx, tx, doc, level, id).await?, seat),
+            Some(ctx) => (person_right(k, &ctx, tx, doc, level, id).await?, seat),
             None => (false, None),
         },
         (Some("l"), Some(link)) => (level >= 2 && links::by_id(tx, tenant, id, "Viewer", link).await?.is_some(), seat),

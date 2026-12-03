@@ -29,7 +29,9 @@ pub(crate) fn remember(v: Vault) {
     *VAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
 }
 
-fn handle() -> Result<Vault> {
+/// Live's own handle: it also proves that a call of another app's operation is Live's (`payments.rs`, `session.rs`); kept inside
+/// this crate, never handed to another.
+pub(crate) fn handle() -> Result<Vault> {
     VAULT.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| Error::Unavailable("Live was registered without its vault handle".into()))
 }
 

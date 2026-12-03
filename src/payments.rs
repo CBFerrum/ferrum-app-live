@@ -1,0 +1,290 @@
+//! Tickets for a broadcast (the `live_payments` package, with Payments). Someone asks to buy a ticket on the public watch
+//! page: a `LiveTicket` waits as Pending while its payment is asked of the payment account Live Settings name; the payment
+//! taken makes the ticket Paid and mints its one viewing link, sent to its buyer. The link is the ticket: a priced
+//! broadcast admits no one without one (`session::viewer`).
+//!
+//! Payments' operations are called through the platform's gate in the ticket's transaction as Live (the `uses` of
+//! `packages/live_payments/package.yaml`), the payment once per ticket (the key is the ticket). Payments' events are
+//! claimed under the ticket's row lock: only a Pending ticket moves, so an event delivered twice mints nothing twice.
+
+use crate::{doc_id, links, s, session, settings, ts};
+use async_trait::async_trait;
+use chrono::{Duration, Utc};
+use ferrum_kernel::capability::Invocation;
+use ferrum_kernel::messages::{self, Message, Recipient};
+use ferrum_kernel::outbox::Event;
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, EventSink, HookCtx, Kernel, Result, Tx};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub(crate) const PACKAGE: &str = "live_payments";
+
+/// Payments' operations Live Tickets uses: each declared in its package with the versions it was built for.
+pub(crate) const CREATE: &str = "payments.payment_intent.create";
+pub(crate) const READ: &str = "payments.payment_intent.read";
+
+/// How long a ticket's payment page stays open, unless the account's provider needs it open longer.
+const PAGE_MINUTES: i64 = 30;
+/// A paid ticket's link is made again at most this often (a buyer who lost it asks for a ticket again).
+const RESEND_MINUTES: i64 = 60;
+/// A payment still open to the payer, or being taken.
+const LIVE: [&str; 4] = ["Open", "Awaiting Payer", "Processing", "Authorized"];
+
+/// A broadcast's ticket price as the doc holds it, when it asks one: only where Live Tickets is installed (the field is its own).
+pub(crate) fn price(doc: &Doc) -> Option<String> {
+    let v = doc.get("lpay_price")?;
+    let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+    text.trim().parse::<f64>().ok().filter(|p| *p > 0.0).map(|_| text.trim().to_string())
+}
+
+/// Payments' operation `capability` on `input`, as Live, in `tx`, once per `key` when one is given: its result.
+async fn call(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, input: Value, key: Option<String>) -> Result<Value> {
+    let mut inv = Invocation::new(capability, input);
+    if let Some(key) = key {
+        inv = inv.key(key);
+    }
+    Ok(k.call_tx(&crate::keys::handle()?, ctx, tx, &inv).await?.result)
+}
+
+/// The currency code and the least minutes a payment page stays open, of a payment account (read on the account, never its connection).
+async fn account_terms(k: &Kernel, sys: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(Option<String>, i64)> {
+    let acc = k.get_tx(sys, tx, "PaymentAccount", account, false).await?;
+    let code = match crate::id(&acc, "currency") {
+        Some(c) => k.get_tx(sys, tx, "Currency", c, false).await?.get("code").and_then(Value::as_str).map(str::to_string),
+        None => None,
+    };
+    Ok((code, acc.get("min_page_minutes").and_then(Value::as_i64).unwrap_or(0)))
+}
+
+/// What a refused watcher is told when the broadcast sells tickets: its price and currency. None when it sells none here.
+pub(crate) async fn offer(k: &Kernel, sys: &Ctx, tx: &mut Tx, set: &settings::Settings, doc: &Doc) -> Result<Option<Value>> {
+    let (Some(price), Some(account)) = (price(doc), set.link("lpay_payment_account")) else { return Ok(None) };
+    if !matches!(s(doc, "status"), Some("Scheduled" | "Live")) {
+        return Ok(None);
+    }
+    let (currency, _) = account_terms(k, sys, tx, account).await?;
+    Ok(Some(json!({"price": price, "currency": currency})))
+}
+
+fn email_ok(e: &str) -> bool {
+    let Some((local, domain)) = e.split_once('@') else { return false };
+    e.len() <= 254
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !e.chars().any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>' || c == ',' || c == ';')
+        && !domain.contains('@')
+}
+
+/// Someone asks to buy a ticket (`POST broadcasts/{id}/ticket {email}`, public): `(status, answer)`. The answer is the
+/// payment page's address and nothing else: no address or secret of a link is ever given here.
+pub(crate) async fn buy(k: &Kernel, tenant: Uuid, id: Uuid, email: Option<&str>) -> Result<(u16, Value)> {
+    let none = || (404, json!({"message": "no tickets are sold for this broadcast"}));
+    let sys = session::system(k, tenant).await?;
+    if !sys.schema.packages.iter().any(|p| p == PACKAGE) {
+        return Ok(none());
+    }
+    let mut tx = k.db.tenant_tx(tenant).await?;
+    let set = settings::load(k, &sys, &mut tx).await?;
+    // One buyer at a time on this broadcast: two who ask together for one address make one ticket.
+    let doc = match crate::broadcast::lock(k, &sys, &mut tx, id).await {
+        Ok(doc) => doc,
+        Err(Error::NotFound(_)) => return Ok(none()),
+        Err(e) => return Err(e),
+    };
+    let (Some(amount), Some(account)) = (price(&doc), set.link("lpay_payment_account")) else { return Ok(none()) };
+    if !matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
+        return Ok(none());
+    }
+    let email = email
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| email_ok(e))
+        .ok_or_else(|| Error::field("email", "an email address, where the ticket's link is sent"))?;
+    let known: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select id, status, intent from e_live_ticket where tenant_id = $1 and broadcast = $2 and lower(buyer_email) = $3 and status in ('Pending', 'Paid') \
+         order by (status = 'Paid') desc, created_at limit 1",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(&email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((ticket_id, status, intent)) = known {
+        if status == "Paid" {
+            resend(k, &sys, &mut tx, &doc, ticket_id, &email).await?;
+            tx.commit().await?;
+            return Ok((409, json!({"message": "a ticket for this address is already paid: its link was sent there"})));
+        }
+        // A Pending ticket whose payment is still payable is the one asked for again.
+        if let Some(intent) = intent.and_then(|i| i.parse::<Uuid>().ok()) {
+            let payment = call(k, &sys, &mut tx, READ, json!({"id": intent}), None).await?;
+            let status = s(&payment, "status").unwrap_or_default();
+            if status == "Captured" {
+                return Ok((409, json!({"message": "this ticket is paid: its link follows by email"})));
+            }
+            if LIVE.contains(&status) && payment.get("closing").is_none_or(Value::is_null) {
+                let pay_url = payment.get("pay_url").cloned().unwrap_or(Value::Null);
+                tx.commit().await?;
+                return Ok((200, json!({"pay_url": pay_url})));
+            }
+        }
+        // Its payment ended or was never made: the ticket lapses and a new one is asked for.
+        sqlx::query("update e_live_ticket set status = 'Lapsed' where tenant_id = $1 and id = $2 and status = 'Pending'")
+            .bind(tenant)
+            .bind(ticket_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let (currency, minimum) = account_terms(k, &sys, &mut tx, account).await?;
+    let values = json!({"broadcast": id, "buyer_email": email, "amount": amount, "currency": currency, "status": "Pending"});
+    let ticket = doc_id(&k.insert_tx(&sys, &mut tx, "LiveTicket", values.as_object().cloned().unwrap_or_default()).await?)?;
+    let until = crate::now() + Duration::minutes(PAGE_MINUTES.max(minimum));
+    let watch = watch_address(k, &mut tx, tenant, id).await?;
+    let values = json!({
+        "account": account, "amount": amount, "source_entity": "LiveTicket", "source_id": ticket.to_string(), "purpose": "ticket",
+        "payer_email": email, "description": s(&doc, "title").unwrap_or("Ticket").chars().take(200).collect::<String>(),
+        "return_url": watch, "expires_at": ts(until),
+    });
+    let made = call(k, &sys, &mut tx, CREATE, json!({"values": values}), Some(format!("ticket:{ticket}"))).await?;
+    let intent = made["id"].as_str().ok_or_else(|| Error::internal("Payments answered without its id"))?.to_string();
+    let mut v = Doc::new();
+    v.insert("intent".into(), json!(intent));
+    v.insert("currency".into(), json!(currency));
+    k.set_values_tx(&sys, &mut tx, "LiveTicket", ticket, v).await?;
+    let pay_url = made.get("pay_url").cloned().unwrap_or(Value::Null);
+    tx.commit().await?;
+    Ok((200, json!({"pay_url": pay_url})))
+}
+
+/// The public watch address of a broadcast (no link in it), where the payer comes back to.
+async fn watch_address(k: &Kernel, tx: &mut Tx, tenant: Uuid, id: Uuid) -> Result<Option<String>> {
+    let Some(base) = k.link_base(tenant).await else { return Ok(None) };
+    let slug: String = sqlx::query_scalar("select slug from tenant where id = $1").bind(tenant).fetch_one(&mut **tx).await?;
+    Ok(Some(format!("{}/api/site/{slug}/live/watch/{id}", base.trim_end_matches('/'))))
+}
+
+/// A paid ticket's buyer asks again: a new link is made and sent, at most once an hour (the last link's age says when).
+/// The old link is not revoked: anyone who knows an address could otherwise end a buyer's viewing.
+async fn resend(k: &Kernel, sys: &Ctx, tx: &mut Tx, broadcast: &Doc, ticket: Uuid, email: &str) -> Result<()> {
+    let recent: bool = sqlx::query_scalar(
+        "select exists (select 1 from e_live_ticket t join e_broadcast_link l on l.tenant_id = t.tenant_id and l.id = t.link \
+         where t.tenant_id = $1 and t.id = $2 and l.created_at > now() - make_interval(mins => $3::int))",
+    )
+    .bind(sys.tenant)
+    .bind(ticket)
+    .bind(RESEND_MINUTES as i32)
+    .fetch_one(&mut **tx)
+    .await?;
+    if recent || !matches!(s(broadcast, "status"), Some("Scheduled" | "Live")) {
+        return Ok(());
+    }
+    let link = mint(k, sys, tx, broadcast, ticket, email).await?;
+    let mut v = Doc::new();
+    v.insert("link".into(), json!(link));
+    k.set_values_tx(sys, tx, "LiveTicket", ticket, v).await
+}
+
+/// One viewing link for the ticket, sent to its buyer in this transaction (the platform's outbox sends it once the
+/// transaction commits): the link's id.
+async fn mint(k: &Kernel, sys: &Ctx, tx: &mut Tx, broadcast: &Doc, ticket: Uuid, email: &str) -> Result<Uuid> {
+    // Until the broadcast has begun, and a day beyond it (links last whole days: at least one, at most the most).
+    let start = crate::time(broadcast, "planned_start");
+    let days = start.map_or(1, |t| (t - Utc::now()).num_seconds().max(0) / 86_400 + 1).clamp(1, 90);
+    let made = links::issue(k, sys, tx, broadcast, "Viewer", &json!({"label": format!("Ticket {email}"), "days": days})).await?;
+    let link: Uuid = made["link"].as_str().and_then(|l| l.parse().ok()).ok_or_else(|| Error::internal("a link without its id"))?;
+    let secret = made["secret"].as_str().unwrap_or_default();
+    let address = match made["url"].as_str() {
+        Some(url) => url.to_string(),
+        // No public address is known: the path the buyer's own host serves it at.
+        None => format!("/live/watch/{}#k={secret}", doc_id(broadcast)?),
+    };
+    let starts = start.map(|t| t.format("%a %-d %b %Y, %H:%M UTC").to_string()).unwrap_or_default();
+    let m = Message {
+        template: "live.ticket_link".into(),
+        entity: Some("LiveTicket".into()),
+        record: Some(ticket),
+        to: vec![Recipient::address(email)],
+        values: json!({"title": s(broadcast, "title"), "link": address, "starts": starts}).as_object().cloned().unwrap_or_default(),
+        // The link is a secret: sealed while it waits, never kept in what is recorded of the message.
+        secret: vec!["link".into()],
+        ..Default::default()
+    };
+    messages::send(k, tx, sys, &m).await?;
+    Ok(link)
+}
+
+/// Payments' events about tickets: claimed under the ticket's row lock, then the ticket moved by what the event says.
+pub struct TicketEvents;
+
+#[async_trait]
+impl EventSink for TicketEvents {
+    async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
+        let topic = ev.topic.strip_prefix("payments.").unwrap_or_default();
+        let ours = ev.payload.get("source_entity").and_then(Value::as_str) == Some("LiveTicket")
+            && ev.payload.get("purpose").and_then(Value::as_str) == Some("ticket");
+        if !ours || !matches!(topic, "intent_captured" | "intent_expired" | "intent_failed" | "intent_voided") {
+            return Ok(());
+        }
+        let schema = k.registry.schema(ev.tenant_id).await?;
+        if !schema.packages.iter().any(|p| p == PACKAGE) {
+            return Ok(());
+        }
+        let Some(ticket) = ev.payload.get("source_id").and_then(Value::as_str).and_then(|t| t.parse::<Uuid>().ok()) else { return Ok(()) };
+        let ctx = Ctx::system(ev.tenant_id, schema);
+        let paid = topic == "intent_captured";
+        ferrum_kernel::with_retry(|| async {
+            let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
+            follow(k, &ctx, &mut tx, ticket, paid).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Moves one ticket by its payment, under its row lock: a Pending ticket is Paid and gets its link (`paid`), or Lapsed; any
+/// other is left as it is, so an event told twice changes nothing.
+async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, paid: bool) -> Result<()> {
+    let row: Option<(Uuid, String, Uuid, String)> =
+        sqlx::query_as("select id, status, broadcast, buyer_email from e_live_ticket where tenant_id = $1 and id = $2 for update")
+            .bind(sys.tenant)
+            .bind(ticket)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((_, status, broadcast, buyer)) = row else { return Ok(()) };
+    if status != "Pending" {
+        return Ok(());
+    }
+    let mut v = Doc::new();
+    if paid {
+        let doc = k.get_tx(sys, tx, "Broadcast", broadcast, false).await?;
+        // An ended or cancelled broadcast has nothing to watch: the money is the workspace's to refund in Payments.
+        if !matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
+            return Ok(());
+        }
+        let link = mint(k, sys, tx, &doc, ticket, &buyer).await?;
+        v.insert("status".into(), json!("Paid"));
+        v.insert("link".into(), json!(link));
+        v.insert("paid_at".into(), json!(ts(crate::now())));
+    } else {
+        v.insert("status".into(), json!("Lapsed"));
+    }
+    k.set_values_tx(sys, tx, "LiveTicket", ticket, v).await
+}
+
+/// A priced broadcast admits by link: nobody else can hold a ticket (`session::viewer`).
+pub struct PriceHook;
+
+#[async_trait]
+impl DocHook for PriceHook {
+    async fn validate_change(&self, hc: &mut HookCtx<'_>, _old: Option<&Doc>, doc: &Doc) -> Result<()> {
+        if price(doc).is_some() {
+            let set = settings::load(hc.kernel, hc.ctx, hc.tx).await?;
+            if set.audience(doc) < 2 {
+                return Err(Error::field("lpay_price", "a ticketed broadcast admits by link: set its audience to Link or Public"));
+            }
+        }
+        Ok(())
+    }
+}

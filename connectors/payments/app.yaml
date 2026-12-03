@@ -1,0 +1,16 @@
+# Live's connector with Payments: tickets for a broadcast, paid through a payment account; a ticket bought mints one
+# viewing link. Offered where both are installed.
+id: live-payments
+name: Live Tickets
+version: 0.1.0
+publisher: cbferrum
+summary: Sell tickets to a broadcast: a ticket bought mints one viewing link, sent to its buyer
+categories: [sales]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-live
+support: https://github.com/CBFerrum/ferrum-app-live/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {live: ">=0.6", payments: ">=0.3"}
+packages: [live_payments]
+uninstall: ask
