@@ -130,11 +130,7 @@ pub(crate) async fn buy(k: &Kernel, tenant: Uuid, id: Uuid, email: Option<&str>)
             }
         }
         // Its payment ended or was never made: the ticket lapses and a new one is asked for.
-        sqlx::query("update e_live_ticket set status = 'Lapsed' where tenant_id = $1 and id = $2 and status = 'Pending'")
-            .bind(tenant)
-            .bind(ticket_id)
-            .execute(&mut *tx)
-            .await?;
+        k.set_values_tx(&sys, &mut tx, "LiveTicket", ticket_id, json!({"status": "Lapsed"}).as_object().cloned().unwrap_or_default()).await?;
     }
     let (currency, minimum) = account_terms(k, &sys, &mut tx, account).await?;
     let values = json!({"broadcast": id, "buyer_email": email, "amount": amount, "currency": currency, "status": "Pending"});
@@ -286,5 +282,43 @@ impl DocHook for PriceHook {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_price_asks_a_ticket_only_when_it_is_above_nothing() {
+        let doc = |v: Value| json!({ "lpay_price": v }).as_object().cloned().unwrap();
+        assert_eq!(price(&doc(json!("5.00"))).as_deref(), Some("5.00"));
+        assert_eq!(price(&doc(json!(5))).as_deref(), Some("5"));
+        for none in [json!("0"), json!("0.00"), Value::Null, json!("")] {
+            assert!(price(&doc(none)).is_none());
+        }
+        assert!(price(&Doc::new()).is_none(), "without the package there is no field");
+    }
+
+    #[test]
+    fn a_buyer_gives_one_plain_address() {
+        assert!(email_ok("buyer@example.test"));
+        for bad in ["", "buyer", "@example.test", "buyer@example", "a b@example.test", "a@b@example.test", "a@example.test,b@example.test", "<a@example.test>"]
+        {
+            assert!(!email_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_connectors_are_the_packages_they_name() {
+        let mut all = ferrum_domain::packages().expect("platform packages");
+        all.extend(crate::packages().expect("app packages"));
+        let uses = |name: &str| -> Vec<(String, String)> {
+            all.iter().find(|p| p.name() == name).unwrap().manifest.uses.iter().map(|u| (u.capability.clone(), u.version.clone())).collect()
+        };
+        assert_eq!(uses(PACKAGE), [(CREATE.to_string(), "^0.1".to_string()), (READ.to_string(), "^0.1".to_string())]);
+        assert_eq!(uses(crate::members::PACKAGE), [(crate::members::HOLDS.to_string(), "^0.3".to_string())]);
+        assert!(crate::PAYMENTS_CONNECTOR_MANIFEST.contains("packages: [live_payments]"));
+        assert!(crate::MEMBERS_CONNECTOR_MANIFEST.contains("packages: [live_members]"));
     }
 }

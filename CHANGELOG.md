@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+Needs the same platform as 0.5.0. Database: one entity in the new package `live_payments` (`LiveTicket`) and one field
+on `Broadcast` in each of the two new packages (`lpay_price`, `lmem_access`); package `live` 0.1.2; new packages
+`live_payments` 0.1.0 and `live_members` 0.1.0, each with a connector manifest (`connectors/`).
+
+**Questions and polls on the public page.** The watch page for link holders and anyone the door is open to now holds
+the questions panel: shown and answered questions, the open poll with its counts after a vote, a form to ask (a name,
+optional, and the question). It asks the same routes the shell's page does, with the seat the page watches from, and
+shows the server's words when one refuses (too many questions, closed). The page builds nothing from text it is given
+but text nodes, and holds no inline handler.
+
+**Tickets (Live Tickets, with Payments).** A broadcast may carry a ticket price (`lpay_price`) and Live Settings a payment
+account (`lpay_payment_account`). A refused watcher of such a broadcast is offered a ticket on the watch page: the
+address asked for, the payment's page of Payments, and when the payment is taken the ticket is Paid and its one viewing
+link is made and mailed to the buyer, once however often Payments tells it. A priced broadcast admits by link only: the
+open door is closed on it whatever its audience, and it must be saved with the audience Link or Public. A payment that
+expires, fails or is voided lapses the ticket. A refund made in Payments does not take the link away: it stays valid until
+it expires. A buyer asking again for an address that has paid is sent a new link, at most once an hour; the old one is not
+revoked.
+
+**Broadcasts for members (Live for Members, with Finance).** A broadcast may name a Subscription Access (`lmem_access`):
+signed-in people whose subscription grants it watch, and the workspace's own people by right; a viewing link and the open
+door are refused. Finance is asked (`finance.subscription_access.holds`, as the watching person) at every renewal and every
+30 seconds by the relay; when it cannot answer, nobody is let in. Needs ERP's Finance 0.3 (add-on 0.14).
+
 ## 0.5.0
 
 Needs the same platform as 0.4.0. Database: two tables (`live_audience_minute`, `live_poll_vote`) and two entities (`BroadcastQuestion`, `BroadcastPoll`); package `live` 0.1.1. Deploy files change: the relay's auth server is Live.

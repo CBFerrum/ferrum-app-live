@@ -274,6 +274,7 @@ Notes: 🟡 for Ferrum on low delay and the presenter studio means they are buil
 
 ### ✅ Recently shipped
 
+- [x] **0.6.0** Questions and polls on the public watch page; tickets through Payments (a paid ticket mints one viewing link) and broadcasts for members through Finance's subscriptions, as two connector packages.
 - [x] **0.5.0** Live is the relay's auth server: three-minute passes that name their holder, rights re-checked every 30 seconds.
 - [x] **0.4.0** Upkeep runs one workspace at a time, on whichever replica is free; needs Ferrum 0.4.0.
 - [x] **0.3.1** The `LivePlayer` component, which no app used, is not offered; the embed description is.
