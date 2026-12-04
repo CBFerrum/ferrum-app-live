@@ -8,7 +8,7 @@
 use chrono::Utc;
 use ferrum_app_live::relay::FakeRelay;
 use ferrum_kernel::tenant::NewTenant;
-use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, EventSink, HookRegistry, Kernel, KernelSettings, ListQuery, Site, SiteRequest};
+use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, EventSink, HookRegistry, Kernel, KernelSettings, ListQuery, SiteRequest};
 use ferrum_meta::Catalog;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -147,7 +147,7 @@ impl T {
             schema_version: 1,
             ..Default::default()
         };
-        for sink in self.k.hooks.event_sinks() {
+        for (_, sink) in self.k.hooks.event_sinks(&self.admin.schema.packages) {
             sink.on_event(&self.k, &ev).await.expect("event");
         }
     }
@@ -274,7 +274,7 @@ async fn scenario() {
     k.run_action(&cashier, "PaymentIntent", intent_id, "mark_received", json!({"amount": "5.00", "reference": "TRF-1"})).await.unwrap();
     t.settle().await;
     let paid = k.get(&admin, "LiveTicket", ticket, false).await.unwrap();
-    assert_eq!(paid["status"], "Paid", "{paid}");
+    assert_eq!(paid["status"], "Paid", "{paid:?}");
     assert!(paid["link"].as_str().is_some() && paid["paid_at"].as_str().is_some());
     let viewer_links = "select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2 and kind = 'Viewer'";
     assert_eq!(t.count(viewer_links, gala).await, 1);
@@ -385,7 +385,7 @@ async fn scenario() {
     t.deliver("payments.refund_failed", tk1).await;
     let failed = k.get(&admin, "LiveTicket", tk1, false).await.unwrap();
     assert_eq!(failed["status"], "Being Returned");
-    assert!(failed["refund_problem"].as_str().is_some_and(|p| p.contains("the bank refused it")), "{failed}");
+    assert!(failed["refund_problem"].as_str().is_some_and(|p| p.contains("the bank refused it")), "{failed:?}");
     // ...and a person approves it in Payments later: the ticket reads Refunded, the buyer is told once more.
     t.exec("update e_payment_refund set status = 'Requested', last_refusal = null where tenant_id = $1 and id = $2", refund1).await;
     // (A bank-transfer account sends nothing: the person approves it and records it paid out.)

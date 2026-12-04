@@ -122,17 +122,18 @@ pub async fn revoke_all(tx: &mut Tx, tenant: Uuid, broadcast: Uuid) -> Result<u6
 }
 
 /// Revokes the viewing links of a broadcast made under `label` (a ticket's: its buyer), at once, in the transaction that asked.
-pub async fn revoke_label(tx: &mut Tx, tenant: Uuid, broadcast: Uuid, label: &str) -> Result<u64> {
-    let n = sqlx::query(
-        "update e_broadcast_link set revoked_at = now() where tenant_id = $1 and broadcast = $2 and kind = 'Viewer' and label = $3 and revoked_at is null",
-    )
-    .bind(tenant)
-    .bind(broadcast)
-    .bind(label)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    Ok(n)
+pub async fn revoke_label(k: &Kernel, sys: &Ctx, tx: &mut Tx, broadcast: Uuid, label: &str) -> Result<usize> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("select id from e_broadcast_link where tenant_id = $1 and broadcast = $2 and kind = 'Viewer' and label = $3 and revoked_at is null")
+            .bind(sys.tenant)
+            .bind(broadcast)
+            .bind(label)
+            .fetch_all(&mut **tx)
+            .await?;
+    for id in &ids {
+        k.set_values_tx(sys, tx, "BroadcastLink", *id, json!({"revoked_at": ts(crate::now())}).as_object().cloned().unwrap_or_default()).await?;
+    }
+    Ok(ids.len())
 }
 
 /// A presenter link starts a broadcast once: the first start takes it and says who presented.

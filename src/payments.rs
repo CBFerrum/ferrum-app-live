@@ -355,7 +355,7 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
         ("Paid", now) if !now.is_empty() && now != "Captured" => {
             // The money came back: the ticket ends, and every link made for it stops working at once (the relay asks again within
             // half a minute).
-            links::revoke_label(tx, sys.tenant, broadcast, &format!("Ticket {buyer}")).await?;
+            links::revoke_label(k, sys, tx, broadcast, &format!("Ticket {buyer}")).await?;
             v.insert("status".into(), json!("Reversed"));
         }
         _ => return Ok(()),
