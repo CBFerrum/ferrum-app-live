@@ -210,7 +210,8 @@ async fn mint(k: &Kernel, sys: &Ctx, tx: &mut Tx, broadcast: &Doc, ticket: Uuid,
     Ok(link)
 }
 
-/// Payments' events about tickets: claimed under the ticket's row lock, then the ticket moved by what the event says.
+/// Payments' events about tickets: a hint, never the answer. Each says only that a ticket's payment changed; the payment is
+/// read under the ticket's row lock and the ticket moved by what it reads now.
 pub struct TicketEvents;
 
 #[async_trait]
@@ -219,7 +220,7 @@ impl EventSink for TicketEvents {
         let topic = ev.topic.strip_prefix("payments.").unwrap_or_default();
         let ours = ev.payload.get("source_entity").and_then(Value::as_str) == Some("LiveTicket")
             && ev.payload.get("purpose").and_then(Value::as_str) == Some("ticket");
-        if !ours || !matches!(topic, "intent_captured" | "intent_expired" | "intent_failed" | "intent_voided") {
+        if !ours || !matches!(topic, "intent_captured" | "intent_capture_reversed" | "intent_expired" | "intent_failed" | "intent_voided") {
             return Ok(());
         }
         let schema = k.registry.schema(ev.tenant_id).await?;
@@ -228,10 +229,9 @@ impl EventSink for TicketEvents {
         }
         let Some(ticket) = ev.payload.get("source_id").and_then(Value::as_str).and_then(|t| t.parse::<Uuid>().ok()) else { return Ok(()) };
         let ctx = Ctx::system(ev.tenant_id, schema);
-        let paid = topic == "intent_captured";
         ferrum_kernel::with_retry(|| async {
             let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
-            follow(k, &ctx, &mut tx, ticket, paid).await?;
+            follow(k, &ctx, &mut tx, ticket).await?;
             tx.commit().await?;
             Ok(())
         })
@@ -239,32 +239,52 @@ impl EventSink for TicketEvents {
     }
 }
 
-/// Moves one ticket by its payment, under its row lock: a Pending ticket is Paid and gets its link (`paid`), or Lapsed; any
-/// other is left as it is, so an event told twice changes nothing.
-async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, paid: bool) -> Result<()> {
-    let row: Option<(Uuid, String, Uuid, String)> =
-        sqlx::query_as("select id, status, broadcast, buyer_email from e_live_ticket where tenant_id = $1 and id = $2 for update")
+/// Moves one ticket by its payment as it reads now, under the ticket's row lock: a Pending ticket whose payment is taken
+/// is Paid and gets its link, one whose payment ended is Lapsed, and a Paid ticket whose payment is no longer taken (a
+/// capture reversed) is Reversed and its links stop working. Anything else is left as it is, so an event told twice, or
+/// one that names a payment that is not the ticket's or says what is not so, changes nothing.
+async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> {
+    let row: Option<(String, Uuid, String, Option<String>)> =
+        sqlx::query_as("select status, broadcast, buyer_email, intent from e_live_ticket where tenant_id = $1 and id = $2 for update")
             .bind(sys.tenant)
             .bind(ticket)
             .fetch_optional(&mut **tx)
             .await?;
-    let Some((_, status, broadcast, buyer)) = row else { return Ok(()) };
-    if status != "Pending" {
+    let Some((status, broadcast, buyer, intent)) = row else { return Ok(()) };
+    let Some(intent) = intent.and_then(|i| i.parse::<Uuid>().ok()) else { return Ok(()) };
+    let payment = call(k, sys, tx, READ, json!({"id": intent}), None).await?;
+    // The ticket's own payment, as it was asked for.
+    let own = s(&payment, "source_entity") == Some("LiveTicket")
+        && s(&payment, "purpose") == Some("ticket")
+        && s(&payment, "source_id") == Some(ticket.to_string().as_str());
+    if !own {
         return Ok(());
     }
+    let taken = s(&payment, "status").unwrap_or_default();
+    let late = payment.get("late").and_then(Value::as_bool).unwrap_or(false);
     let mut v = Doc::new();
-    if paid {
-        let doc = k.get_tx(sys, tx, "Broadcast", broadcast, false).await?;
-        // An ended or cancelled broadcast has nothing to watch: the money is the workspace's to refund in Payments.
-        if !matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
-            return Ok(());
+    match (status.as_str(), taken) {
+        ("Pending", "Captured") if !late => {
+            let doc = k.get_tx(sys, tx, "Broadcast", broadcast, false).await?;
+            // An ended or cancelled broadcast has nothing to watch: the money is the workspace's to refund in Payments.
+            if !matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
+                return Ok(());
+            }
+            let link = mint(k, sys, tx, &doc, ticket, &buyer).await?;
+            v.insert("status".into(), json!("Paid"));
+            v.insert("link".into(), json!(link));
+            v.insert("paid_at".into(), json!(ts(crate::now())));
         }
-        let link = mint(k, sys, tx, &doc, ticket, &buyer).await?;
-        v.insert("status".into(), json!("Paid"));
-        v.insert("link".into(), json!(link));
-        v.insert("paid_at".into(), json!(ts(crate::now())));
-    } else {
-        v.insert("status".into(), json!("Lapsed"));
+        ("Pending", "Voided" | "Expired" | "Failed") => {
+            v.insert("status".into(), json!("Lapsed"));
+        }
+        ("Paid", now) if !now.is_empty() && now != "Captured" => {
+            // The money came back: the ticket ends, and every link made for it stops working at once (the relay asks again within
+            // half a minute).
+            links::revoke_label(tx, sys.tenant, broadcast, &format!("Ticket {buyer}")).await?;
+            v.insert("status".into(), json!("Reversed"));
+        }
+        _ => return Ok(()),
     }
     k.set_values_tx(sys, tx, "LiveTicket", ticket, v).await
 }

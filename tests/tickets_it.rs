@@ -98,6 +98,13 @@ impl T {
         n
     }
 
+    /// A write in the tenant's database with the tenant as $1 and `id` as $2 (to set a payment as the provider would leave it).
+    async fn exec(&self, sql: &str, id: Uuid) {
+        let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(self.tenant).bind(id).execute(&mut *tx).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        tx.commit().await.unwrap();
+    }
+
     async fn find_one(&self, entity: &str, filters: Value) -> Doc {
         let q = ListQuery { filters: ferrum_kernel::query::parse_filters(&filters).unwrap(), limit: Some(500), ..Default::default() };
         let rows = self.k.list(&self.admin, entity, &q).await.unwrap().rows;
@@ -304,12 +311,35 @@ async fn scenario() {
     refused(k.insert(&admin, "Broadcast", obj(json!({"title": "x", "audience": "Members", "lpay_price": "5"}))).await, "invalid");
 
     // ───────────── an_expired_payment_lapses_the_ticket ─────────────
+    // The event is a hint: the payment is read, so it must really have ended.
+    t.deliver("payments.intent_expired", twice_ticket).await;
+    assert_eq!(k.get(&admin, "LiveTicket", twice_ticket, false).await.unwrap()["status"], "Pending", "an expiry the payment does not show changes nothing");
+    let twice_intent: Uuid = k.get(&admin, "LiveTicket", twice_ticket, false).await.unwrap()["intent"].as_str().unwrap().parse().unwrap();
+    t.exec("update e_payment_intent set status = 'Expired' where tenant_id = $1 and id = $2", twice_intent).await;
     t.deliver("payments.intent_expired", twice_ticket).await;
     let lapsed = k.get(&admin, "LiveTicket", twice_ticket, false).await.unwrap();
     assert_eq!((lapsed["status"].as_str(), lapsed["link"].clone()), (Some("Lapsed"), Value::Null));
     assert_eq!(t.count("select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2", twice).await, 0, "no link");
     t.deliver("payments.intent_captured", twice_ticket).await;
     assert_eq!(k.get(&admin, "LiveTicket", twice_ticket, false).await.unwrap()["status"], "Lapsed", "a late event moves a Lapsed ticket no more");
+
+    // ───────────── a_reversed_capture_ends_access: the event is a hint, the payment is read ─────────────
+    // An event naming a ticket whose payment is still open, or a ticket that is not there, changes nothing.
+    let later = uid(&t.find_one("LiveTicket", json!({"buyer_email": "later@example.test"})).await);
+    let links_of = "select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2";
+    let before = t.count(links_of, gala).await;
+    t.deliver("payments.intent_captured", later).await;
+    t.deliver("payments.intent_captured", Uuid::now_v7()).await;
+    t.deliver("payments.intent_capture_reversed", later).await;
+    assert_eq!((k.get(&admin, "LiveTicket", later, false).await.unwrap()["status"].clone(), t.count(links_of, gala).await), (json!("Pending"), before));
+    assert_eq!(k.get(&admin, "LiveTicket", ticket, false).await.unwrap()["status"], "Paid", "an event of another payment does not move this ticket");
+    // The paid ticket's capture is reversed: the ticket ends and its link stops working, once.
+    t.exec("update e_payment_intent set status = 'Processing' where tenant_id = $1 and id = $2", intent_id).await;
+    t.deliver("payments.intent_capture_reversed", ticket).await;
+    t.deliver("payments.intent_capture_reversed", ticket).await;
+    assert_eq!(k.get(&admin, "LiveTicket", ticket, false).await.unwrap()["status"], "Reversed");
+    assert_eq!(t.count("select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2 and revoked_at is not null", gala).await, 1);
+    assert_eq!(t.watch(None, gala, Some(&secret), 9).await.0, 404, "the reversed ticket's link no longer admits");
 
     // ───────────── a_priced_broadcast_must_admit_by_link ─────────────
     let members = broadcast(json!({"audience": "Link"})).await;

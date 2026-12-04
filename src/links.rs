@@ -121,6 +121,20 @@ pub async fn revoke_all(tx: &mut Tx, tenant: Uuid, broadcast: Uuid) -> Result<u6
     Ok(n)
 }
 
+/// Revokes the viewing links of a broadcast made under `label` (a ticket's: its buyer), at once, in the transaction that asked.
+pub async fn revoke_label(tx: &mut Tx, tenant: Uuid, broadcast: Uuid, label: &str) -> Result<u64> {
+    let n = sqlx::query(
+        "update e_broadcast_link set revoked_at = now() where tenant_id = $1 and broadcast = $2 and kind = 'Viewer' and label = $3 and revoked_at is null",
+    )
+    .bind(tenant)
+    .bind(broadcast)
+    .bind(label)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(n)
+}
+
 /// A presenter link starts a broadcast once: the first start takes it and says who presented.
 pub async fn take(tx: &mut Tx, tenant: Uuid, link: Uuid) -> Result<bool> {
     let n = sqlx::query("update e_broadcast_link set used_at = now() where tenant_id = $1 and id = $2 and used_at is null")
