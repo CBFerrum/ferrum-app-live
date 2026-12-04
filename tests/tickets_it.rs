@@ -341,6 +341,34 @@ async fn scenario() {
     assert_eq!(t.count("select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2 and revoked_at is not null", gala).await, 1);
     assert_eq!(t.watch(None, gala, Some(&secret), 9).await.0, 404, "the reversed ticket's link no longer admits");
 
+    // ───────────── money_taken_after_the_broadcast_ended_is_given_back_once: without the grant, then with it ─────────────
+    let refunds = "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2";
+    let late_one = async |email: &str| -> (Uuid, Uuid, Uuid) {
+        let b = broadcast(json!({"lpay_price": "5.00"})).await;
+        assert_eq!(t.ticket(b, email).await.0, 200);
+        let tk = uid(&t.find_one("LiveTicket", json!({"broadcast": b.to_string()})).await);
+        // The broadcast is called off while the payer is still at the payment page; then the money arrives.
+        k.run_action(&admin, "Broadcast", b, "call_off", Value::Null).await.unwrap();
+        let pi: Uuid = k.get(&admin, "LiveTicket", tk, false).await.unwrap()["intent"].as_str().unwrap().parse().unwrap();
+        k.run_action(&cashier, "PaymentIntent", pi, "mark_received", json!({"amount": "5.00", "reference": format!("TRF-{tk}")})).await.unwrap();
+        t.settle().await;
+        (b, tk, pi)
+    };
+    let returned = |t: &T, email: &str| t.mail.0.lock().unwrap().iter().filter(|m| m.0 == email && m.1.starts_with("Your payment for")).count();
+    let (b1, tk1, pi1) = late_one("late1@example.test").await;
+    let one = k.get(&admin, "LiveTicket", tk1, false).await.unwrap();
+    assert_eq!((one["status"].as_str(), one["link"].clone()), (Some("Being Returned"), Value::Null), "no grant: a person in Payments approves the refund");
+    assert_eq!(t.count(refunds, pi1).await, 1);
+    assert_eq!(t.count("select count(*) from e_broadcast_link where tenant_id = $1 and broadcast = $2", b1).await, 0, "no link for money that gives no access");
+    t.deliver("payments.intent_captured", tk1).await;
+    t.settle().await;
+    assert_eq!((t.count(refunds, pi1).await, returned(&t, "late1@example.test")), (1, 1), "told twice, asked and told once");
+    let grant = json!({"app": "live", "may": "Approve Its Refunds", "account": account.to_string(), "up_to": "1000", "per_day": "5000"});
+    k.insert(&a, "PaymentGrant", obj(grant)).await.unwrap();
+    let (_, tk2, pi2) = late_one("late2@example.test").await;
+    assert_eq!(k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"], "Refunded", "within Live's grant the refund is approved at once");
+    assert_eq!((t.count(refunds, pi2).await, returned(&t, "late2@example.test")), (1, 1));
+
     // ───────────── a_priced_broadcast_must_admit_by_link ─────────────
     let members = broadcast(json!({"audience": "Link"})).await;
     let said = refused(k.update(&admin, "Broadcast", members, obj(json!({"audience": "Members", "lpay_price": "5"})), None).await, "invalid");

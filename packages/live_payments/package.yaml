@@ -8,6 +8,7 @@ field_prefix: lpay_
 uses:
   - {capability: payments.payment_intent.create, version: "^0.1"}
   - {capability: payments.payment_intent.read, version: "^0.1"}
+  - {capability: payments.payment_intent.refund, version: "^0.1"}
 overlays:
   - entity: Broadcast
     ops:
@@ -29,5 +30,16 @@ messages:
         email:
           subject: "Your ticket: {{ values.title }}"
           body: "<p>Thank you. Watch here: <a href=\"{{ values.link }}\">{{ values.link }}</a></p><p>{{ values.starts }}</p><p>The link is yours alone: it admits one viewer at a time.</p>"
+  - key: live.ticket_returned
+    label: "To a ticket's buyer: a payment that gave no access is being returned"
+    entity: LiveTicket
+    category: transactional
+    channels: [email]
+    values: [title, amount, outcome]
+    languages:
+      en:
+        email:
+          subject: "Your payment for {{ values.title }}"
+          body: "<p>You paid {{ values.amount }} for a ticket to {{ values.title }}, but your payment reached us when the broadcast was over, so it gives no access.</p><p>Your money {{ values.outcome }}.</p>"
 personal_data:
   - {entity: LiveTicket, match: buyer_email, erase: [buyer_email]}

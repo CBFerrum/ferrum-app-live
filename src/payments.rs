@@ -22,6 +22,7 @@ pub(crate) const PACKAGE: &str = "live_payments";
 /// Payments' operations Live Tickets uses: each declared in its package with the versions it was built for.
 pub(crate) const CREATE: &str = "payments.payment_intent.create";
 pub(crate) const READ: &str = "payments.payment_intent.read";
+pub(crate) const REFUND: &str = "payments.payment_intent.refund";
 
 /// How long a ticket's payment page stays open, unless the account's provider needs it open longer.
 const PAGE_MINUTES: i64 = 30;
@@ -264,16 +265,19 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
     let late = payment.get("late").and_then(Value::as_bool).unwrap_or(false);
     let mut v = Doc::new();
     match (status.as_str(), taken) {
-        ("Pending", "Captured") if !late => {
+        ("Pending" | "Lapsed", "Captured") => {
             let doc = k.get_tx(sys, tx, "Broadcast", broadcast, false).await?;
-            // An ended or cancelled broadcast has nothing to watch: the money is the workspace's to refund in Payments.
-            if !matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
-                return Ok(());
+            // Taken in time for a broadcast still to watch: a ticket. Otherwise (it ended or was cancelled, or the payment
+            // came after its page closed, or the ticket had lapsed) the money is given back, once.
+            if status == "Pending" && !late && matches!(s(&doc, "status"), Some("Scheduled" | "Live")) {
+                let link = mint(k, sys, tx, &doc, ticket, &buyer).await?;
+                v.insert("status".into(), json!("Paid"));
+                v.insert("link".into(), json!(link));
+                v.insert("paid_at".into(), json!(ts(crate::now())));
+            } else {
+                let state = give_back(k, sys, tx, ticket, intent, &payment, &doc, &buyer).await?;
+                v.insert("status".into(), json!(state));
             }
-            let link = mint(k, sys, tx, &doc, ticket, &buyer).await?;
-            v.insert("status".into(), json!("Paid"));
-            v.insert("link".into(), json!(link));
-            v.insert("paid_at".into(), json!(ts(crate::now())));
         }
         ("Pending", "Voided" | "Expired" | "Failed") => {
             v.insert("status".into(), json!("Lapsed"));
@@ -287,6 +291,38 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
         _ => return Ok(()),
     }
     k.set_values_tx(sys, tx, "LiveTicket", ticket, v).await
+}
+
+/// Money taken for a ticket that gives no access is asked back from Payments in full, once (the key is the ticket), and the
+/// buyer told. Where Live holds a grant to approve its refunds on the account the refund is approved here, else it waits in
+/// Payments for a person: the ticket reads `Refunded` or `Being Returned` by which.
+async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uuid, payment: &Value, broadcast: &Doc, buyer: &str) -> Result<&'static str> {
+    let amount = payment.get("captured_amount").cloned().unwrap_or(Value::Null);
+    let key = format!("ticket-late-refund:{ticket}");
+    let note = format!("Ticket {ticket} for {}: paid when it gave no access", s(broadcast, "title").unwrap_or_default());
+    let params = |approve: bool| json!({"id": intent, "params": {"amount": amount, "reason": "Other", "note": note, "approve": approve}});
+    // Approved by Live where an administrator granted it that; else a person in Payments approves it. A refused call leaves nothing behind.
+    let asked = match call(k, sys, tx, REFUND, params(true), Some(key.clone())).await {
+        Err(Error::Forbidden(_)) => call(k, sys, tx, REFUND, params(false), Some(key)).await?,
+        other => other?,
+    };
+    let waiting = s(&asked, "status") == Some("Requested");
+    let m = Message {
+        template: "live.ticket_returned".into(),
+        entity: Some("LiveTicket".into()),
+        record: Some(ticket),
+        to: vec![Recipient::address(buyer)],
+        values: json!({
+            "title": s(broadcast, "title"), "amount": amount,
+            "outcome": if waiting { "is being returned: a person confirms it" } else { "has been returned" },
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default(),
+        ..Default::default()
+    };
+    messages::send(k, tx, sys, &m).await?;
+    Ok(if waiting { "Being Returned" } else { "Refunded" })
 }
 
 /// A priced broadcast admits by link: nobody else can hold a ticket (`session::viewer`).
@@ -336,7 +372,7 @@ mod tests {
         let uses = |name: &str| -> Vec<(String, String)> {
             all.iter().find(|p| p.name() == name).unwrap().manifest.uses.iter().map(|u| (u.capability.clone(), u.version.clone())).collect()
         };
-        assert_eq!(uses(PACKAGE), [(CREATE.to_string(), "^0.1".to_string()), (READ.to_string(), "^0.1".to_string())]);
+        assert_eq!(uses(PACKAGE), [(CREATE.to_string(), "^0.1".to_string()), (READ.to_string(), "^0.1".to_string()), (REFUND.to_string(), "^0.1".to_string())]);
         assert_eq!(uses(crate::members::PACKAGE), [(crate::members::HOLDS.to_string(), "^0.3".to_string())]);
         assert!(crate::PAYMENTS_CONNECTOR_MANIFEST.contains("packages: [live_payments]"));
         assert!(crate::MEMBERS_CONNECTOR_MANIFEST.contains("packages: [live_members]"));
