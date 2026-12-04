@@ -9,6 +9,7 @@ uses:
   - {capability: payments.payment_intent.create, version: "^0.1"}
   - {capability: payments.payment_intent.read, version: "^0.1"}
   - {capability: payments.payment_intent.refund, version: "^0.1"}
+  - {capability: payments.payment_account.read, version: "^0.1"}
 overlays:
   - entity: Broadcast
     ops:

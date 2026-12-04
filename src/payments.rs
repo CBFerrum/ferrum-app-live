@@ -23,6 +23,7 @@ pub(crate) const PACKAGE: &str = "live_payments";
 pub(crate) const CREATE: &str = "payments.payment_intent.create";
 pub(crate) const READ: &str = "payments.payment_intent.read";
 pub(crate) const REFUND: &str = "payments.payment_intent.refund";
+pub(crate) const ACCOUNT: &str = "payments.payment_account.read";
 
 /// How long a ticket's payment page stays open, unless the account's provider needs it open longer.
 const PAGE_MINUTES: i64 = 30;
@@ -47,9 +48,15 @@ async fn call(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, input: Value
     Ok(k.call_tx(&crate::keys::handle()?, ctx, tx, &inv).await?.result)
 }
 
-/// The currency code and the least minutes a payment page stays open, of a payment account (read on the account, never its connection).
+/// A gate answer as a record.
+fn doc_of(v: Value) -> Doc {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+/// The currency code and the least minutes a payment page stays open, of a payment account: read through Payments' own
+/// operation (never its connection or its table); the code is read off ERP's Currency record the account names.
 async fn account_terms(k: &Kernel, sys: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(Option<String>, i64)> {
-    let acc = k.get_tx(sys, tx, "PaymentAccount", account, false).await?;
+    let acc = doc_of(call(k, sys, tx, ACCOUNT, json!({"id": account}), None).await?);
     let code = match crate::id(&acc, "currency") {
         Some(c) => k.get_tx(sys, tx, "Currency", c, false).await?.get("code").and_then(Value::as_str).map(str::to_string),
         None => None,
@@ -119,7 +126,7 @@ pub(crate) async fn buy(k: &Kernel, tenant: Uuid, id: Uuid, email: Option<&str>)
         }
         // A Pending ticket whose payment is still payable is the one asked for again.
         if let Some(intent) = intent.and_then(|i| i.parse::<Uuid>().ok()) {
-            let payment = call(k, &sys, &mut tx, READ, json!({"id": intent}), None).await?;
+            let payment = doc_of(call(k, &sys, &mut tx, READ, json!({"id": intent}), None).await?);
             let status = s(&payment, "status").unwrap_or_default();
             if status == "Captured" {
                 return Ok((409, json!({"message": "this ticket is paid: its link follows by email"})));
@@ -253,7 +260,7 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
             .await?;
     let Some((status, broadcast, buyer, intent)) = row else { return Ok(()) };
     let Some(intent) = intent.and_then(|i| i.parse::<Uuid>().ok()) else { return Ok(()) };
-    let payment = call(k, sys, tx, READ, json!({"id": intent}), None).await?;
+    let payment = doc_of(call(k, sys, tx, READ, json!({"id": intent}), None).await?);
     // The ticket's own payment, as it was asked for.
     let own = s(&payment, "source_entity") == Some("LiveTicket")
         && s(&payment, "purpose") == Some("ticket")
@@ -296,16 +303,16 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
 /// Money taken for a ticket that gives no access is asked back from Payments in full, once (the key is the ticket), and the
 /// buyer told. Where Live holds a grant to approve its refunds on the account the refund is approved here, else it waits in
 /// Payments for a person: the ticket reads `Refunded` or `Being Returned` by which.
-async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uuid, payment: &Value, broadcast: &Doc, buyer: &str) -> Result<&'static str> {
+async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uuid, payment: &Doc, broadcast: &Doc, buyer: &str) -> Result<&'static str> {
     let amount = payment.get("captured_amount").cloned().unwrap_or(Value::Null);
     let key = format!("ticket-late-refund:{ticket}");
     let note = format!("Ticket {ticket} for {}: paid when it gave no access", s(broadcast, "title").unwrap_or_default());
     let params = |approve: bool| json!({"id": intent, "params": {"amount": amount, "reason": "Other", "note": note, "approve": approve}});
     // Approved by Live where an administrator granted it that; else a person in Payments approves it. A refused call leaves nothing behind.
-    let asked = match call(k, sys, tx, REFUND, params(true), Some(key.clone())).await {
+    let asked = doc_of(match call(k, sys, tx, REFUND, params(true), Some(key.clone())).await {
         Err(Error::Forbidden(_)) => call(k, sys, tx, REFUND, params(false), Some(key)).await?,
         other => other?,
-    };
+    });
     let waiting = s(&asked, "status") == Some("Requested");
     let m = Message {
         template: "live.ticket_returned".into(),
@@ -372,7 +379,15 @@ mod tests {
         let uses = |name: &str| -> Vec<(String, String)> {
             all.iter().find(|p| p.name() == name).unwrap().manifest.uses.iter().map(|u| (u.capability.clone(), u.version.clone())).collect()
         };
-        assert_eq!(uses(PACKAGE), [(CREATE.to_string(), "^0.1".to_string()), (READ.to_string(), "^0.1".to_string()), (REFUND.to_string(), "^0.1".to_string())]);
+        assert_eq!(
+            uses(PACKAGE),
+            [
+                (CREATE.to_string(), "^0.1".to_string()),
+                (READ.to_string(), "^0.1".to_string()),
+                (REFUND.to_string(), "^0.1".to_string()),
+                (ACCOUNT.to_string(), "^0.1".to_string())
+            ]
+        );
         assert_eq!(uses(crate::members::PACKAGE), [(crate::members::HOLDS.to_string(), "^0.3".to_string())]);
         assert!(crate::PAYMENTS_CONNECTOR_MANIFEST.contains("packages: [live_payments]"));
         assert!(crate::MEMBERS_CONNECTOR_MANIFEST.contains("packages: [live_members]"));
