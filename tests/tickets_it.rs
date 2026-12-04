@@ -101,7 +101,14 @@ impl T {
     /// A write in the tenant's database with the tenant as $1 and `id` as $2 (to set a payment as the provider would leave it).
     async fn exec(&self, sql: &str, id: Uuid) {
         let mut tx = self.k.db.tenant_tx(self.tenant).await.unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(self.tenant).bind(id).execute(&mut *tx).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let n = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .bind(self.tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows_affected();
+        assert_eq!(n, 1, "{sql} changed one row");
         tx.commit().await.unwrap();
     }
 
@@ -381,7 +388,14 @@ async fn scenario() {
     assert!(failed["refund_problem"].as_str().is_some_and(|p| p.contains("the bank refused it")), "{failed}");
     // ...and a person approves it in Payments later: the ticket reads Refunded, the buyer is told once more.
     t.exec("update e_payment_refund set status = 'Requested', last_refusal = null where tenant_id = $1 and id = $2", refund1).await;
-    k.submit(&cashier, "PaymentRefund", refund1, None).await.unwrap();
+    // (A bank-transfer account sends nothing: the person approves it and records it paid out.)
+    let pay_out = async |rf: Uuid| {
+        if k.get(&cashier, "PaymentRefund", rf, false).await.unwrap()["status"] == "Requested" {
+            k.submit(&cashier, "PaymentRefund", rf, None).await.expect("approved by another person");
+        }
+        k.run_action(&cashier, "PaymentRefund", rf, "mark_paid_out", json!({"reference": format!("TRF-BACK-{rf}")})).await.expect("recorded paid out");
+    };
+    pay_out(refund1).await;
     t.settle().await;
     assert_eq!(k.get(&admin, "LiveTicket", tk1, false).await.unwrap()["status"], "Refunded");
     assert_eq!(returned(&t, "late1@example.test"), 2);
@@ -391,6 +405,10 @@ async fn scenario() {
     let grant = json!({"app": "live", "may": "Approve Its Refunds", "account": account.to_string(), "up_to": "1000", "per_day": "5000"});
     k.insert(&a, "PaymentGrant", obj(grant)).await.unwrap();
     let (_, tk2, pi2) = late_one("late2@example.test").await;
+    // A grant lets Live approve at once where the account allows it; a bank-transfer account still needs a person to record the payout.
+    let refund2: Uuid = k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["refund"].as_str().unwrap().parse().unwrap();
+    assert_eq!(k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"], "Being Returned");
+    pay_out(refund2).await;
     t.settle().await;
     assert_eq!(
         k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"],
