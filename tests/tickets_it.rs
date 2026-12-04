@@ -369,6 +369,22 @@ async fn scenario() {
     assert_eq!(k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"], "Refunded", "within Live's grant the refund is approved at once");
     assert_eq!((t.count(refunds, pi2).await, returned(&t, "late2@example.test")), (1, 1));
 
+    // ───────────── asking_for_tickets_is_bounded: a public route cannot start payments without end ─────────────
+    let crowded = broadcast(json!({"lpay_price": "5.00"})).await;
+    {
+        let sys = Ctx::system(tenant, admin.schema.clone());
+        let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+        for i in 0..50 {
+            let v = obj(json!({"broadcast": crowded.to_string(), "buyer_email": format!("crowd{i}@example.test"), "amount": "5.00", "status": "Pending"}));
+            k.insert_tx(&sys, &mut tx, "LiveTicket", v).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let (st, said) = t.ticket(crowded, "onemore@example.test").await;
+    assert_eq!(st, 429, "{said}");
+    assert_eq!(t.count(tickets, crowded).await, 50, "no ticket and no payment were made for it");
+    assert_eq!(t.ticket(gala, "after-crowd@example.test").await.0, 200, "another broadcast is not held");
+
     // ───────────── a_priced_broadcast_must_admit_by_link ─────────────
     let members = broadcast(json!({"audience": "Link"})).await;
     let said = refused(k.update(&admin, "Broadcast", members, obj(json!({"audience": "Members", "lpay_price": "5"})), None).await, "invalid");

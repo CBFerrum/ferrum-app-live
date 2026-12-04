@@ -27,6 +27,10 @@ pub(crate) const ACCOUNT: &str = "payments.payment_account.read";
 
 /// How long a ticket's payment page stays open, unless the account's provider needs it open longer.
 const PAGE_MINUTES: i64 = 30;
+/// Pending tickets of one broadcast made within `WAITING_MINUTES` beyond which no new one is asked for: the route is public, and
+/// each ticket asks Payments for a payment, so one visitor with many addresses cannot make an unbounded number.
+const MOST_WAITING: i64 = 50;
+const WAITING_MINUTES: i32 = 15;
 /// A paid ticket's link is made again at most this often (a buyer who lost it asks for a ticket again).
 const RESEND_MINUTES: i64 = 60;
 /// A payment still open to the payer, or being taken.
@@ -139,6 +143,17 @@ pub(crate) async fn buy(k: &Kernel, tenant: Uuid, id: Uuid, email: Option<&str>)
         }
         // Its payment ended or was never made: the ticket lapses and a new one is asked for.
         k.set_values_tx(&sys, &mut tx, "LiveTicket", ticket_id, json!({"status": "Lapsed"}).as_object().cloned().unwrap_or_default()).await?;
+    }
+    let waiting: i64 = sqlx::query_scalar(
+        "select count(*) from e_live_ticket where tenant_id = $1 and broadcast = $2 and status = 'Pending' and created_at > now() - make_interval(mins => $3)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(WAITING_MINUTES)
+    .fetch_one(&mut *tx)
+    .await?;
+    if waiting >= MOST_WAITING {
+        return Ok((429, json!({"message": "many tickets are being asked for just now: try again in a few minutes"})));
     }
     let (currency, minimum) = account_terms(k, &sys, &mut tx, account).await?;
     let values = json!({"broadcast": id, "buyer_email": email, "amount": amount, "currency": currency, "status": "Pending"});
