@@ -14,5 +14,7 @@
     - {name: status, type: select, options: [Pending, Paid, Lapsed, Reversed, Being Returned, Refunded], default: Pending, read_only: true, in_list: true, in_filter: true}
     - {name: intent, type: data, read_only: true, hidden: true}
     - {name: link, type: link, to: BroadcastLink, read_only: true}
+    - {name: refund, type: data, read_only: true, hidden: true}
+    - {name: refund_problem, type: text, max_length: 2000, read_only: true, description: "Why the refund of money taken for this ticket did not go through: a person settles it in Payments"}
     - {name: paid_at, type: datetime, read_only: true}
-  list: {columns: [created_at, broadcast, buyer_email, amount, status], sort: created_at desc}
+  list: {columns: [created_at, broadcast, buyer_email, amount, status, refund_problem], sort: created_at desc}

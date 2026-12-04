@@ -24,6 +24,7 @@ pub(crate) const CREATE: &str = "payments.payment_intent.create";
 pub(crate) const READ: &str = "payments.payment_intent.read";
 pub(crate) const REFUND: &str = "payments.payment_intent.refund";
 pub(crate) const ACCOUNT: &str = "payments.payment_account.read";
+pub(crate) const REFUND_READ: &str = "payments.payment_refund.read";
 
 /// How long a ticket's payment page stays open, unless the account's provider needs it open longer.
 const PAGE_MINUTES: i64 = 30;
@@ -241,25 +242,71 @@ pub struct TicketEvents;
 impl EventSink for TicketEvents {
     async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
         let topic = ev.topic.strip_prefix("payments.").unwrap_or_default();
-        let ours = ev.payload.get("source_entity").and_then(Value::as_str) == Some("LiveTicket")
-            && ev.payload.get("purpose").and_then(Value::as_str) == Some("ticket");
-        if !ours || !matches!(topic, "intent_captured" | "intent_capture_reversed" | "intent_expired" | "intent_failed" | "intent_voided") {
+        let named = |field: &str| ev.payload.get(field).and_then(Value::as_str);
+        let refund = matches!(topic, "refund_succeeded" | "refund_failed" | "refund_reversed");
+        // A payment's events say its purpose; a refund's say what the payment was for.
+        let ours = named("source_entity") == Some("LiveTicket") && (refund || named("purpose") == Some("ticket"));
+        if !ours || !(refund || matches!(topic, "intent_captured" | "intent_capture_reversed" | "intent_expired" | "intent_failed" | "intent_voided")) {
             return Ok(());
         }
         let schema = k.registry.schema(ev.tenant_id).await?;
         if !schema.packages.iter().any(|p| p == PACKAGE) {
             return Ok(());
         }
-        let Some(ticket) = ev.payload.get("source_id").and_then(Value::as_str).and_then(|t| t.parse::<Uuid>().ok()) else { return Ok(()) };
+        let Some(ticket) = named("source_id").and_then(|t| t.parse::<Uuid>().ok()) else { return Ok(()) };
         let ctx = Ctx::system(ev.tenant_id, schema);
         ferrum_kernel::with_retry(|| async {
             let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
-            follow(k, &ctx, &mut tx, ticket).await?;
+            if refund {
+                follow_refund(k, &ctx, &mut tx, ticket).await?;
+            } else {
+                follow(k, &ctx, &mut tx, ticket).await?;
+            }
             tx.commit().await?;
             Ok(())
         })
         .await
     }
+}
+
+/// Moves a ticket whose money is being returned by its refund as Payments reads it now (never by the event): Succeeded, the
+/// ticket is Refunded and the buyer told, once; Failed, Declined or Reversed, it stays `Being Returned` and says why, for a
+/// person to settle in Payments. A refund that is not the ticket's own, or still on its way, changes nothing.
+async fn follow_refund(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> {
+    let row: Option<(String, String, Uuid, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("select status, buyer_email, broadcast, intent, refund, refund_problem from e_live_ticket where tenant_id = $1 and id = $2 for update")
+            .bind(sys.tenant)
+            .bind(ticket)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((status, buyer, broadcast, intent, refund, problem)) = row else { return Ok(()) };
+    let (Some(intent), Some(refund)) = (intent, refund.and_then(|r| r.parse::<Uuid>().ok())) else { return Ok(()) };
+    if status != "Being Returned" {
+        return Ok(());
+    }
+    let asked = doc_of(call(k, sys, tx, REFUND_READ, json!({"id": refund}), None).await?);
+    if s(&asked, "intent") != Some(intent.as_str()) {
+        return Ok(());
+    }
+    let mut v = Doc::new();
+    match s(&asked, "status").unwrap_or_default() {
+        "Succeeded" => {
+            let doc = k.get_tx(sys, tx, "Broadcast", broadcast, false).await?;
+            v.insert("status".into(), json!("Refunded"));
+            v.insert("refund_problem".into(), Value::Null);
+            tell_returned(k, sys, tx, ticket, &buyer, &doc, asked.get("amount").cloned().unwrap_or(Value::Null), "has been returned").await?;
+        }
+        bad @ ("Failed" | "Declined" | "Reversed") => {
+            let why = format!("The refund {}{}", bad.to_lowercase(), s(&asked, "last_refusal").map(|r| format!(": {r}")).unwrap_or_default());
+            let why: String = why.chars().take(2000).collect();
+            if problem.as_deref() == Some(why.as_str()) {
+                return Ok(());
+            }
+            v.insert("refund_problem".into(), json!(why));
+        }
+        _ => return Ok(()),
+    }
+    k.set_values_tx(sys, tx, "LiveTicket", ticket, v).await
 }
 
 /// Moves one ticket by its payment as it reads now, under the ticket's row lock: a Pending ticket whose payment is taken
@@ -297,8 +344,9 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
                 v.insert("link".into(), json!(link));
                 v.insert("paid_at".into(), json!(ts(crate::now())));
             } else {
-                let state = give_back(k, sys, tx, ticket, intent, &payment, &doc, &buyer).await?;
-                v.insert("status".into(), json!(state));
+                let refund = give_back(k, sys, tx, ticket, intent, &payment, &doc, &buyer).await?;
+                v.insert("status".into(), json!("Being Returned"));
+                v.insert("refund".into(), json!(refund.to_string()));
             }
         }
         ("Pending", "Voided" | "Expired" | "Failed") => {
@@ -317,8 +365,9 @@ async fn follow(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid) -> Result<()> 
 
 /// Money taken for a ticket that gives no access is asked back from Payments in full, once (the key is the ticket), and the
 /// buyer told. Where Live holds a grant to approve its refunds on the account the refund is approved here, else it waits in
-/// Payments for a person: the ticket reads `Refunded` or `Being Returned` by which.
-async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uuid, payment: &Doc, broadcast: &Doc, buyer: &str) -> Result<&'static str> {
+/// Payments for a person. Either way the ticket reads `Being Returned` until Payments says the refund is gone
+/// (`follow_refund`): the refund's id is kept on the ticket.
+async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uuid, payment: &Doc, broadcast: &Doc, buyer: &str) -> Result<Uuid> {
     let amount = payment.get("captured_amount").cloned().unwrap_or(Value::Null);
     let key = format!("ticket-late-refund:{ticket}");
     let note = format!("Ticket {ticket} for {}: paid when it gave no access", s(broadcast, "title").unwrap_or_default());
@@ -328,23 +377,24 @@ async fn give_back(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, intent: Uui
         Err(Error::Forbidden(_)) => call(k, sys, tx, REFUND, params(false), Some(key)).await?,
         other => other?,
     });
-    let waiting = s(&asked, "status") == Some("Requested");
+    let refund = s(&asked, "refund").and_then(|r| r.parse::<Uuid>().ok()).ok_or_else(|| Error::internal("Payments answered a refund without its id"))?;
+    let outcome = if s(&asked, "status") == Some("Requested") { "is being returned: a person confirms it" } else { "is on its way back" };
+    tell_returned(k, sys, tx, ticket, buyer, broadcast, amount, outcome).await?;
+    Ok(refund)
+}
+
+/// The buyer is told where the money taken for a ticket that gave no access stands (`live.ticket_returned`).
+async fn tell_returned(k: &Kernel, sys: &Ctx, tx: &mut Tx, ticket: Uuid, buyer: &str, broadcast: &Doc, amount: Value, outcome: &str) -> Result<()> {
     let m = Message {
         template: "live.ticket_returned".into(),
         entity: Some("LiveTicket".into()),
         record: Some(ticket),
         to: vec![Recipient::address(buyer)],
-        values: json!({
-            "title": s(broadcast, "title"), "amount": amount,
-            "outcome": if waiting { "is being returned: a person confirms it" } else { "has been returned" },
-        })
-        .as_object()
-        .cloned()
-        .unwrap_or_default(),
+        values: json!({"title": s(broadcast, "title"), "amount": amount, "outcome": outcome}).as_object().cloned().unwrap_or_default(),
         ..Default::default()
     };
     messages::send(k, tx, sys, &m).await?;
-    Ok(if waiting { "Being Returned" } else { "Refunded" })
+    Ok(())
 }
 
 /// A priced broadcast admits by link: nobody else can hold a ticket (`session::viewer`).

@@ -363,11 +363,41 @@ async fn scenario() {
     t.deliver("payments.intent_captured", tk1).await;
     t.settle().await;
     assert_eq!((t.count(refunds, pi1).await, returned(&t, "late1@example.test")), (1, 1), "told twice, asked and told once");
+    // ───────────── being_returned_moves_on: the refund is read back, never taken from the event ─────────────
+    let refund1: Uuid = one["refund"].as_str().expect("the ticket keeps its refund").parse().unwrap();
+    t.deliver("payments.refund_succeeded", tk1).await;
+    t.deliver("payments.refund_succeeded", later).await;
+    assert_eq!(
+        k.get(&admin, "LiveTicket", tk1, false).await.unwrap()["status"],
+        "Being Returned",
+        "the refund is still only asked: an event that says otherwise changes nothing"
+    );
+    assert_eq!(k.get(&admin, "LiveTicket", later, false).await.unwrap()["status"], "Pending", "an event of another refund changes nothing");
+    // A failed refund keeps the ticket as it is and says why.
+    t.exec("update e_payment_refund set status = 'Failed', last_refusal = 'the bank refused it' where tenant_id = $1 and id = $2", refund1).await;
+    t.deliver("payments.refund_failed", tk1).await;
+    let failed = k.get(&admin, "LiveTicket", tk1, false).await.unwrap();
+    assert_eq!(failed["status"], "Being Returned");
+    assert!(failed["refund_problem"].as_str().is_some_and(|p| p.contains("the bank refused it")), "{failed}");
+    // ...and a person approves it in Payments later: the ticket reads Refunded, the buyer is told once more.
+    t.exec("update e_payment_refund set status = 'Requested', last_refusal = null where tenant_id = $1 and id = $2", refund1).await;
+    k.submit(&cashier, "PaymentRefund", refund1, None).await.unwrap();
+    t.settle().await;
+    assert_eq!(k.get(&admin, "LiveTicket", tk1, false).await.unwrap()["status"], "Refunded");
+    assert_eq!(returned(&t, "late1@example.test"), 2);
+    t.deliver("payments.refund_succeeded", tk1).await;
+    t.settle().await;
+    assert_eq!(returned(&t, "late1@example.test"), 2, "once");
     let grant = json!({"app": "live", "may": "Approve Its Refunds", "account": account.to_string(), "up_to": "1000", "per_day": "5000"});
     k.insert(&a, "PaymentGrant", obj(grant)).await.unwrap();
     let (_, tk2, pi2) = late_one("late2@example.test").await;
-    assert_eq!(k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"], "Refunded", "within Live's grant the refund is approved at once");
-    assert_eq!((t.count(refunds, pi2).await, returned(&t, "late2@example.test")), (1, 1));
+    t.settle().await;
+    assert_eq!(
+        k.get(&admin, "LiveTicket", tk2, false).await.unwrap()["status"],
+        "Refunded",
+        "within Live's grant the refund is approved at once, and when it is gone the ticket says so"
+    );
+    assert_eq!((t.count(refunds, pi2).await, returned(&t, "late2@example.test")), (1, 2));
 
     // ───────────── asking_for_tickets_is_bounded: a public route cannot start payments without end ─────────────
     let crowded = broadcast(json!({"lpay_price": "5.00"})).await;
